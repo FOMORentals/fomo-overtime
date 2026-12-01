@@ -36,13 +36,25 @@ only with Jamie's OK, in the same pull request as the change.
 
 **Give away (added 6 Nov).** Someone on a slot can press *Give away* on the post and pick a colleague. The colleague gets a DM with *Take it* / *No thanks*. The giver stays on the slot until it's accepted; on accept the claim moves across in one transaction (spaces unchanged, same paid/leave-early route, the taker's clash check applies), calendars move, both are told. Not treated as a drop-out, so no Sam alert. Audit: `claim.offer`, `claim.offer_decline`, `claim.swap`.
 
-**Shared team calendar (added 6 Nov).** A "FOMO Overtime" Google Calendar owned by Jamie and shared with the team shows every slot: red "OPEN" while a space is free, green with names once covered, removed if cancelled. Events are "free" time so nobody looks busy. Kept in step on every change; the 15-minute cron catches up anything missed. Off until `OT_TEAM_CALENDAR_ID` is set.
+**Overtime already worked (1 Dec 2026, Jamie approved Sam's spec, via #app-requests).** For shifts worked before anyone posted them (e.g. a last-minute early opening).
+- *Posting:* the /overtime form accepts a start time that has passed, back to the day the last month-end summary sent to payroll was made (before any summary has been sent: 31 days). Older dates are refused with "sort it out with Sam". Future slots work as before. A new post dated today or earlier shows an "I worked this too" tick box for the poster.
+- *The post:* marked "Already worked", with only *I worked this* (and *Undo mine*) plus the usual Edit / freelancer / Cancel menu. No Claim, Give away, Withdraw, reminders, noon reposts or unclaimed alerts, and no nudge if nobody presses. The 15-minute check never closes it as "happened with nobody on it".
+- *I worked this:* each person presses it for themselves (nobody puts anyone else on a shift). Paid slots get the Paid / Time instead choice with the leave time; free slots skip it. The usual clash warning applies. People needed caps presses; the poster, Sam or Jamie can raise it with Edit.
+- *Calendars:* on the shared team calendar in green with names, never "OPEN". Nothing on anyone's own calendar.
+- *Approval (new, Jamie 1 Dec 2026):* a Paid-route shift on a paid slot recorded this way is "Waiting for approval" and doesn't count yet. Sam gets a Slack DM per shift with Approve / Leave out; the admin page has a "Waiting for approval" list (any month) with the same buttons. Sam or Jamie can approve, never their own: Sam's go to Jamie. Leave out is the same as "Leave out of pay"; putting it back in pay approves it. £0 shifts (Free, Time instead, freelancers) need no approval. The person gets a DM when it's approved or left out, and their Home tab shows "waiting for approval" until then. An admin switching a waiting shift to Paid approves it (unless it's their own); switching it to Time instead removes the need.
+- *Marked:* "Recorded after" on the admin page and "recorded after the event" in the month-end summary.
+- *Month end:* shifts still waiting are left out of the totals and listed under "Still to approve" in the summary DM; once approved they go in the next summary. Payroll is never held up. The within-an-hour flag still applies.
+- *Undo, edit, cancel:* a person can undo their own until it's approved or left out. The poster, Sam or Jamie can edit (the time stays in the past) or cancel until anyone on it is approved or left out; after that only Sam or Jamie change it, with Leave out of pay or the Paid / Time instead switch, locked once sent to payroll.
+- *Freelancers:* can be assigned to a past slot as now (£0, no approval, no calendar invite since it's already happened).
+- *Audit:* `claim.worked`, `claim.unworked`, `claim.approve`, `claim.leave_out`.
+
+**Shared team calendar (added 6 Nov).** A "FOMO Overtime" Google Calendar owned by Jamie and shared with the team shows every slot: red "OPEN" while a space is free, green with names once covered, removed if cancelled. Events are "free" time so nobody looks busy. Kept in step on every change; the 15-minute cron catches up anything missed. Off until `OT_TEAM_CALENDAR_ID` is set (set in Vercel production since 7 Nov 2026; checked working 1 Dec 2026).
 
 **Monday round-up (added 6 Nov).** Mondays from 8am, one message in #rentals_overtime listing this week's slots (Mon to Sun), who's on each and how many spaces are open.
 
 **Drop-outs.** Withdraw freely until 48 hours before. After that it's still allowed, but the slot is reposted and Sam is alerted.
 
-**Earnings.** A finished shift counts automatically unless an admin flags it. Each person sees upcoming overtime and earnings by month on the Home tab or with `/overtime me`.
+**Earnings.** A finished shift counts automatically unless an admin flags it, except a paid shift recorded after the event, which waits for approval (1 Dec 2026, below). Each person sees upcoming overtime and earnings by month on the Home tab or with `/overtime me`.
 
 **Month end.** At 9am on the Monday before pay day (final Friday), Sam is DM'd a per-person summary of all finished, unpaid overtime up to then. He approves it, it goes to Jamie with a CSV link for Mark Pearson's team, and when Jamie presses "Sent to payroll" everything in it is marked paid. Note: overtime worked between the summary and month end lands in the next month's summary (same as today's "no 💲 yet" approach).
 

@@ -4,6 +4,7 @@ import {
   amountFor, calendarWindow, canClaim, claimsToComplete, dueNudges, isLateWithdrawal, money, pairedSlotWarnings,
   canSwitchRoute, parseFee, payRunCsv, payRunDue, payableClaims, statusAfterCount, roundupDue, slotsInWeek, canOffer, offersEarlyFinish, totalsByPerson, validateSlotInput, HOUR,
 } from "./rules";
+import { approverFor, canRecordWorked, counts, isDecided, needsApproval, pastCutoff, validatePastSlot, waitingClaims } from "./rules";
 import { londonToUtc, slotInstants, summaryDay } from "./time";
 import type { Claim, Slot, SlotInput } from "./types";
 
@@ -245,4 +246,59 @@ test("admin switch between Paid and Time instead: team shifts on paid slots, unt
   assert.equal(canSwitchRoute({ ...c, route: "paid" }, slot({ feePence: 0 }), "early_finish"), "free");
   assert.equal(canSwitchRoute({ ...c, freelancer: true }, paid, "paid"), "freelancer");
   assert.equal(canSwitchRoute({ ...c, status: "withdrawn" }, paid, "paid"), "not_active");
+});
+
+// ---------- overtime already worked (Sam, 1 Dec 2026) ----------
+
+test("past slots: back to the day the last summary sent to payroll was made", () => {
+  assert.equal(pastCutoff("2026-11-23", "2026-12-01"), "2026-11-23");
+  assert.equal(pastCutoff(null, "2026-12-01"), "2026-10-31", "no summary sent yet: 31 days");
+  assert.deepEqual(validatePastSlot({ date: "2026-11-23" }, "2026-11-23"), []);
+  assert.match(validatePastSlot({ date: "2026-11-20" }, "2026-11-23")[0], /sort it out with Sam/);
+  // The form accepts a passed start time only when asked to.
+  assert.deepEqual(validateSlotInput(input({ date: "2026-11-05", startTime: "07:30", endTime: "08:00" }), NOW, { allowPast: true }), []);
+  assert.ok(validateSlotInput(input({ date: "2026-11-05", startTime: "07:30", endTime: "08:00" }), NOW).some((e) => /already passed/.test(e)));
+});
+
+test("late shifts: paid ones wait for approval, £0 ones count straight away", () => {
+  assert.equal(needsApproval({ late: true, amountPence: 2500 }), true);
+  assert.equal(needsApproval({ late: true, amountPence: 0 }), false, "Free or Time instead");
+  assert.equal(needsApproval({ late: true, amountPence: 0, freelancer: true }), false);
+  assert.equal(needsApproval({ late: false, amountPence: 2500 }), false, "normal claims count automatically, as before");
+  assert.equal(counts({ flagged: false, approval: "waiting" }), false);
+  assert.equal(counts({ flagged: false, approval: "approved" }), true);
+  assert.equal(counts({ flagged: true, approval: "left_out" }), false);
+  assert.equal(counts({ flagged: false }), true);
+  assert.equal(isDecided({ approval: "approved" }), true);
+  assert.equal(isDecided({ approval: "waiting" }), false);
+});
+
+test("Sam approves late shifts; his own go to Jamie", () => {
+  const SAM = "sam@fomorentals.co.uk", JAMIE = "jamie@fomorentals.co.uk";
+  assert.equal(approverFor("rosie@fomorentals.co.uk", SAM, JAMIE), SAM);
+  assert.equal(approverFor("Sam@fomorentals.co.uk", SAM, JAMIE), JAMIE);
+  assert.equal(approverFor(JAMIE, SAM, JAMIE), SAM);
+});
+
+test("I worked this: only on an Already worked slot, within the cap and cut-off, with the clash warning", () => {
+  const past = slot({ date: "2026-11-05", startTime: "07:30", endTime: "08:00", pastShift: true, spaces: 2 });
+  assert.deepEqual(canRecordWorked(past, [], "paid", "2026-11-01"), { ok: true });
+  assert.equal((canRecordWorked({ ...past, pastShift: false }, [], "paid", "2026-11-01") as { reason: string }).reason, "not_past");
+  assert.equal((canRecordWorked(past, [], "paid", "2026-11-06") as { reason: string }).reason, "before_cutoff");
+  assert.equal((canRecordWorked({ ...past, claimedCount: 2 }, [], "paid", "2026-11-01") as { reason: string }).reason, "full");
+  assert.equal((canRecordWorked({ ...past, status: "cancelled" }, [], "paid", "2026-11-01") as { reason: string }).reason, "closed");
+  assert.equal((canRecordWorked(past, [{ slotId: past.id, startAt: 0, endAt: 1 }], "paid", "2026-11-01") as { reason: string }).reason, "already_claimed");
+  const other = { slotId: "other", startAt: past.startAt + 10 * 60_000, endAt: past.endAt + 10 * 60_000 };
+  assert.equal((canRecordWorked(past, [other], "paid", "2026-11-01") as { reason: string }).reason, "clash");
+  assert.deepEqual(canRecordWorked(past, [other], "paid", "2026-11-01", true), { ok: true });
+});
+
+test("month end: waiting shifts are left out of the totals and listed separately", () => {
+  const c = (over: Partial<Claim>): Claim => claim({ status: "completed", ...over });
+  const waiting = c({ id: "w", late: true, approval: "waiting", amountPence: 5000 });
+  const approved = c({ id: "a", late: true, approval: "approved", amountPence: 5000 });
+  const leftOut = c({ id: "l", late: true, approval: "left_out", flagged: true, amountPence: 5000 });
+  const normal = c({ id: "n", amountPence: 5000 });
+  assert.deepEqual(payableClaims([waiting, approved, leftOut, normal]).map((x) => x.id), ["a", "n"]);
+  assert.deepEqual(waitingClaims([waiting, approved, leftOut, normal]).map((x) => x.id), ["w"]);
 });

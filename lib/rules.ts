@@ -2,7 +2,7 @@
  * The business rules agreed with Jamie on 5 Nov 2026 (thread "Build Sam's overtime tracker").
  * Pure functions only, so every rule here is covered by rules.test.ts.
  */
-import { addDays, isDateString, isTimeString, londonParts, londonToUtc, minutesOf, slotInstants } from "./time";
+import { addDays, isDateString, isTimeString, londonParts, londonToUtc, minutesOf, prettyDate, slotInstants } from "./time";
 import type { Claim, Route, Slot, SlotInput } from "./types";
 
 export const HOUR = 3_600_000;
@@ -182,9 +182,14 @@ export function claimsToComplete(claims: Claim[], now: number): Claim[] {
 
 // ---------- month end ----------
 
-/** Earnings ready for the next pay run: completed, not flagged, not already paid, more than £0. */
+/** Late paid shifts still waiting for approval at month end: listed under "Still to approve", not in the totals. */
+export function waitingClaims(claims: Claim[]): Claim[] {
+  return claims.filter((c) => (c.status === "completed" || c.status === "confirmed") && c.approval === "waiting" && !c.paidRunId);
+}
+
+/** Earnings ready for the next pay run: completed, not flagged, not waiting for approval, not already paid, more than £0. */
 export function payableClaims(claims: Claim[]): Claim[] {
-  return claims.filter((c) => c.status === "completed" && !c.flagged && !c.paidRunId && c.amountPence > 0 && !c.freelancer);
+  return claims.filter((c) => c.status === "completed" && counts(c) && !c.paidRunId && c.amountPence > 0 && !c.freelancer);
 }
 
 /**
@@ -294,4 +299,70 @@ export function payRunCsv(claims: Claim[]): string {
     rows.push([t.name, t.email, "", "TOTAL", (t.totalPence / 100).toFixed(2)]);
   }
   return rows.map((r) => r.map(csvEscape).join(",")).join("\n") + "\n";
+}
+
+// ---------- overtime already worked (Sam, 1 Dec 2026; Jamie approved the approval step) ----------
+
+/** Has this slot's start time already passed? */
+export function isPast(startAt: number, now: number): boolean {
+  return startAt <= now;
+}
+
+/**
+ * How far back a shift can be posted: the day the last summary sent to payroll was made (London date),
+ * so nothing goes back into a pay period already sent. Before any summary has been sent: 31 days.
+ */
+export const NO_SUMMARY_LOOKBACK_DAYS = 31;
+
+export function pastCutoff(lastSentSummaryMadeOn: string | null, today: string): string {
+  return lastSentSummaryMadeOn ?? addDays(today, -NO_SUMMARY_LOOKBACK_DAYS);
+}
+
+export function beforeCutoffText(cutoff: string): string {
+  return `That's before ${prettyDate(cutoff)}, when the last overtime summary went to payroll. Please sort it out with Sam.`;
+}
+
+/** Extra checks for a slot whose start has passed. Returns errors (empty = fine). */
+export function validatePastSlot(input: Pick<SlotInput, "date">, cutoff: string): string[] {
+  return input.date < cutoff ? [beforeCutoffText(cutoff)] : [];
+}
+
+/** A paid shift recorded after the event waits for approval; £0 ones (Free, Time instead, freelancers) count straight away. */
+export function needsApproval(c: Pick<Claim, "late" | "amountPence" | "freelancer">): boolean {
+  return !!c.late && !c.freelancer && c.amountPence > 0;
+}
+
+/** Counts towards earnings and the month-end summary: not left out, not still waiting for approval. */
+export function counts(c: Pick<Claim, "flagged" | "approval">): boolean {
+  return !c.flagged && c.approval !== "waiting";
+}
+
+/** Has anyone on the slot been approved or left out? Then only Sam or Jamie can change it, on the admin page. */
+export function isDecided(c: Pick<Claim, "approval">): boolean {
+  return c.approval === "approved" || c.approval === "left_out";
+}
+
+/** Sam approves late shifts; nobody approves their own, so Sam's go to Jamie. */
+export function approverFor(claimEmail: string, sam: string, jamie: string): string {
+  return claimEmail.toLowerCase() === sam.toLowerCase() ? jamie : sam;
+}
+
+export type WorkedRefusal = "not_past" | "closed" | "before_cutoff" | "already_claimed" | "full" | "clash";
+
+/** "I worked this": run inside the database transaction. Overlap is a warning, as when claiming. */
+export function canRecordWorked(
+  slot: Pick<Slot, "id" | "pastShift" | "status" | "spaces" | "claimedCount" | "date" | "startAt" | "endAt" | "leaveEarlyAt">,
+  usersActiveClaims: Pick<Claim, "slotId" | "startAt" | "endAt">[],
+  route: Route,
+  cutoff: string,
+  clashConfirmed = false,
+): { ok: true } | { ok: false; reason: WorkedRefusal; clashWith?: string } {
+  if (!slot.pastShift) return { ok: false, reason: "not_past" };
+  if (slot.status !== "open" && slot.status !== "full") return { ok: false, reason: "closed" };
+  if (slot.date < cutoff) return { ok: false, reason: "before_cutoff" };
+  if (usersActiveClaims.some((c) => c.slotId === slot.id)) return { ok: false, reason: "already_claimed" };
+  if (spacesLeft(slot) <= 0) return { ok: false, reason: "full" };
+  const clash = usersActiveClaims.find((c) => overlaps(calendarWindow(slot, route), c));
+  if (clash && !clashConfirmed) return { ok: false, reason: "clash", clashWith: clash.slotId };
+  return { ok: true };
 }

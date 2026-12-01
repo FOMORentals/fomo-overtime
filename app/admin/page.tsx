@@ -1,12 +1,12 @@
 import { revalidatePath } from "next/cache";
 import { adminEmail } from "@/lib/admin-session";
 import { COL, db } from "@/lib/firestore";
-import { money, pairedSlotWarnings, totalsByPerson } from "@/lib/rules";
+import { counts, money, pairedSlotWarnings, totalsByPerson } from "@/lib/rules";
 import { staffByEmail } from "@/lib/staff";
-import { afterRouteSwitch } from "@/lib/actions";
-import { claimsInMonth, getPayRun, getSlot, liveSlots, setClaimFlag, switchClaimRoute, type Actor } from "@/lib/store";
+import { afterDecision, afterRouteSwitch } from "@/lib/actions";
+import { claimsInMonth, claimsWaitingApproval, decideApproval, getClaim, getPayRun, getSlot, liveSlots, setClaimFlag, switchClaimRoute, type Actor } from "@/lib/store";
 import { finalFriday, londonParts, monthLabel, prettyDate } from "@/lib/time";
-import { ClaimsList, type SlotFees } from "./claims-list";
+import { ClaimsList, Group, type SlotFees } from "./claims-list";
 
 export const dynamic = "force-dynamic";
 
@@ -26,8 +26,32 @@ async function flagAction(form: FormData) {
 async function unflagAction(form: FormData) {
   "use server";
   const actor = await adminActor();
-  await setClaimFlag(String(form.get("claimId")), false, null, actor);
+  const claimId = String(form.get("claimId"));
+  const before = await getClaim(claimId);
+  await setClaimFlag(claimId, false, null, actor);
+  // Putting a left-out late shift back in pay approves it: tell the person and redraw the approval DM.
+  if (before?.approval === "left_out") {
+    const after = await getClaim(claimId);
+    if (after) await afterDecision(after);
+  }
   revalidatePath("/admin");
+}
+
+async function decide(form: FormData, decision: "approved" | "left_out") {
+  const actor = await adminActor();
+  const claim = await decideApproval(String(form.get("claimId")), decision, actor);
+  await afterDecision(claim);
+  revalidatePath("/admin");
+}
+
+async function approveAction(form: FormData) {
+  "use server";
+  await decide(form, "approved");
+}
+
+async function leaveOutAction(form: FormData) {
+  "use server";
+  await decide(form, "left_out");
 }
 
 async function switchRouteAction(form: FormData) {
@@ -67,11 +91,12 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
   const thisMonth = londonParts(now).date.slice(0, 7);
   const sp = await searchParams;
   const month = sp.month && /^\d{4}-\d{2}$/.test(sp.month) ? sp.month : thisMonth;
-  const [all, slots, run, tickSnap] = await Promise.all([
+  const [all, slots, run, tickSnap, waiting] = await Promise.all([
     claimsInMonth(month),
     liveSlots(now),
     getPayRun(month),
     db().collection(COL.meta).doc("tick").get(),
+    claimsWaitingApproval(),
   ]);
   // Each active claim's slot fee: freelancers are £0 on payroll (they invoice FOMO), but Sam wants to see what
   // they're owed (11 Nov); team members' shifts on paid slots can be switched between Paid and Time instead (23 Nov).
@@ -83,7 +108,7 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
   const flTotals = new Map<string, number>();
   for (const c of flClaims) flTotals.set(c.name, (flTotals.get(c.name) ?? 0) + (fees[c.id] ?? 0));
   const counted = all.filter((c) => c.status === "completed" || (c.status === "confirmed" && c.endAt <= now));
-  const payable = counted.filter((c) => !c.flagged && c.amountPence > 0);
+  const payable = counted.filter((c) => counts(c) && c.amountPence > 0);
   const totals = totalsByPerson(payable);
   const warnings = pairedSlotWarnings(payable);
   const tick = tickSnap.data() as { lastRunAt?: number; lastSuccessAt?: number; lastFailures?: number } | undefined;
@@ -112,7 +137,26 @@ export default async function Admin({ searchParams }: { searchParams: Promise<{ 
         {(tick?.lastFailures ?? 0) > 0 ? `; the latest run had ${tick?.lastFailures} problem(s), see Sentry.` : "."}
       </p>
 
-      <h2>Totals (finished, not flagged)</h2>
+      {waiting.length > 0 && (
+        <>
+          <h2 className="warn">Waiting for approval</h2>
+          <p className="muted">
+            Paid shifts recorded after the event. They don&apos;t count until approved; anything still here at month end is listed in the
+            summary under &quot;Still to approve&quot; and goes in the next one once approved. Leave out is the same as Leave out of pay.
+          </p>
+          <Group
+            title="To approve"
+            claims={waiting}
+            now={now}
+            flagAction={flagAction}
+            unflagAction={unflagAction}
+            fees={{}}
+            approvals={{ approveAction, leaveOutAction, viewer: email }}
+          />
+        </>
+      )}
+
+      <h2>Totals (finished, not flagged, approved)</h2>
       <div className="scroll">
         <table>
           <thead><tr><th>Person</th><th className="num">Slots</th><th className="num">Total</th></tr></thead>
