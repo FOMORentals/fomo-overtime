@@ -59,7 +59,7 @@ test("form round trip", () => {
   const f = readSlotForm(values);
   assert.deepEqual(f, {
     kind: "Early opening", title: "Andrew Berekdar", rentmanJob: "", details: "Keys in the safe", date: "2026-11-10",
-    startTimeRaw: "05:40", startTime: "05:40", endTime: "06:10", feeRaw: "50", spaces: 1, leaveEarlyAtRaw: "15:00", leaveEarlyAt: "15:00",
+    startTimeRaw: "05:40", startTime: "05:40", endTime: "06:10", feeRaw: "50", spaces: 1, leaveEarlyAtRaw: "15:00", leaveEarlyAt: "15:00", workedToo: false,
   });
   const json = JSON.stringify(modal);
   assert.doesNotMatch(json, /rentmanJob|"endTime"|Early collection|Late return|timepicker/);
@@ -171,4 +171,72 @@ test("switch message says what it is now", () => {
   assert.match(toTime, /time instead/);
   assert.match(toTime, /leave at 15:00/);
   assert.doesNotMatch(routeSwitchMessage({ ...s, leaveEarlyAt: null }, claim, "Jamie"), /leave at/);
+});
+
+// ---------- overtime already worked (Sam, 1 Dec 2026) ----------
+import { approvalMessage, decisionMessage, workedConfirmation, workedRouteModal } from "./views";
+
+const past: Slot = { ...s, id: "p1", pastShift: true, spaces: 2 };
+const late: Claim = { ...claim, id: "p1_U1", slotId: "p1", route: "paid", amountPence: 5000, status: "completed", late: true, approval: "waiting" };
+
+test("Already worked post: only I worked this, no Claim / Give away / Withdraw", () => {
+  const json = JSON.stringify(slotMessage(past, [], "https://x").blocks);
+  assert.match(json, /Already worked/);
+  assert.match(json, /"action_id":"worked"/);
+  assert.doesNotMatch(json, /"action_id":"claim"|give_away|"action_id":"withdraw"/);
+  const one = JSON.stringify(slotMessage({ ...past, claimedCount: 1 }, [late], "https://x").blocks);
+  assert.match(one, /Worked by <@U1>/);
+  assert.match(one, /"action_id":"unworked"/);
+  assert.match(one, /1 of 2 still to press/);
+  const full = JSON.stringify(slotMessage({ ...past, claimedCount: 2 }, [late, { ...late, id: "p1_U2", userId: "U2" }], "https://x").blocks);
+  assert.doesNotMatch(full, /"action_id":"worked"/, "the cap stops more presses");
+});
+
+test("Already worked slot is green with names on the team calendar, never OPEN", () => {
+  const empty = teamEventBody(past, [], "https://x");
+  assert.equal(empty.colorId, "10");
+  assert.doesNotMatch(empty.summary, /OPEN/);
+  assert.match(teamEventBody(past, [late], "https://x").summary, /^Rosie · Early opening/);
+});
+
+test("post form: the I worked this too box shows only on a new post dated today or earlier", () => {
+  const has = (v: unknown) => JSON.stringify(v).includes('"block_id":"workedToo"');
+  assert.equal(has(slotModal(null, "2026-12-01", "2026-12-01")), true);
+  assert.equal(has(slotModal(null, "2026-12-02", "2026-12-01")), false);
+  assert.equal(has(slotModal(s, s.date, "2026-12-01")), false, "not when editing");
+  assert.equal(readSlotForm({ workedToo: { v: { selected_options: [{ value: "yes" }] } } }).workedToo, true);
+  assert.equal(readSlotForm({}).workedToo, false);
+});
+
+test("I worked this: Paid / Time instead choice says who approves", () => {
+  const json = JSON.stringify(workedRouteModal(past, "Sam"));
+  assert.match(json, /once Sam approves/);
+  assert.match(json, /left at \*15:00\*/);
+});
+
+test("approval DM: buttons while waiting, then shows the decision", () => {
+  const waiting = JSON.stringify(approvalMessage(null, late).blocks);
+  assert.match(waiting, /approve_late/);
+  assert.match(waiting, /leave_out_late/);
+  const done = JSON.stringify(approvalMessage(null, { ...late, approval: "approved", decidedBy: "Sam" }).blocks);
+  assert.doesNotMatch(done, /approve_late/);
+  assert.match(done, /Approved by Sam/);
+  assert.match(JSON.stringify(approvalMessage(null, { ...late, status: "withdrawn" }).blocks), /undid it/);
+  assert.match(decisionMessage({ ...late, approval: "approved", decidedBy: "Sam" }), /£50 is in your overtime for November 2026/);
+  assert.match(decisionMessage({ ...late, approval: "left_out", decidedBy: "Sam" }), /left your overtime/);
+  assert.match(workedConfirmation(past, late, "Sam"), /counts once Sam approves/);
+});
+
+test("Home tab: waiting shifts show as waiting and aren't in the total", () => {
+  const view = homeView({ name: "Rosie", adminUrl: null, mine: [late], openSlots: [], now: londonToUtc("2026-11-20", "12:00") });
+  const json = JSON.stringify(view);
+  assert.match(json, /waiting for approval/);
+  assert.match(json, /November 2026\*: £0 \(\+ £50 waiting for approval\)/);
+});
+
+test("month-end summary lists Still to approve, outside the total", () => {
+  const run = { id: "2026-11", createdAt: 0, status: "awaiting_sam" as const, claimIds: [], totalPence: 0, approvedBy: null, approvedAt: null, sentBy: null, sentAt: null };
+  const json = JSON.stringify(payRunBlocks(run, [{ ...late, id: "x", approval: "approved" }], { admin: "a", csv: "c" }, "sam", [late]).blocks);
+  assert.match(json, /Still to approve/);
+  assert.match(json, /recorded after the event/);
 });

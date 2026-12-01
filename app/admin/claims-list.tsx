@@ -20,18 +20,27 @@ function initials(name: string) {
   return name.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("");
 }
 
-export type ClaimGroup = "due" | "upcoming" | "flagged" | "paid" | "dropped";
+export type ClaimGroup = "waiting" | "due" | "upcoming" | "flagged" | "paid" | "dropped";
 
 export function groupOf(c: Claim, now: number): ClaimGroup {
   if (c.status === "withdrawn" || c.status === "cancelled") return "dropped";
   if (c.paidRunId) return "paid";
+  if (c.approval === "waiting") return "waiting";
   if (c.flagged) return "flagged";
   if (c.status === "completed" || c.endAt <= now) return "due";
   return "upcoming";
 }
 
-function Row({ c, now, flagAction, unflagAction, switchAction, fees }: {
-  c: Claim; now: number; flagAction: FormAction; unflagAction: FormAction; switchAction?: FormAction; fees: SlotFees;
+/** Approve / Leave out for late paid shifts (Sam, 1 Dec 2026). Nobody approves their own. */
+export interface Approvals {
+  approveAction: FormAction;
+  leaveOutAction: FormAction;
+  /** The signed-in admin's email. */
+  viewer: string;
+}
+
+function Row({ c, now, flagAction, unflagAction, switchAction, fees, approvals }: {
+  c: Claim; now: number; flagAction: FormAction; unflagAction: FormAction; switchAction?: FormAction; fees: SlotFees; approvals?: Approvals;
 }) {
   const { kind, client } = splitLabel(c.slotLabel);
   const g = groupOf(c, now);
@@ -40,7 +49,8 @@ function Row({ c, now, flagAction, unflagAction, switchAction, fees }: {
   // Paid ↔ Time instead (23 Nov): team members' shifts on paid slots, until sent to payroll.
   const slotFee = fees[c.id] ?? 0;
   const canSwitch = !!switchAction && !c.freelancer && !c.paidRunId && slotFee > 0 && (c.status === "completed" || c.status === "confirmed");
-  const canChange = !c.paidRunId && (c.status === "completed" || c.status === "confirmed") && (c.amountPence > 0 || c.flagged);
+  const canChange = g !== "waiting" && !c.paidRunId && (c.status === "completed" || c.status === "confirmed") && (c.amountPence > 0 || c.flagged);
+  const own = !!approvals && c.email.toLowerCase() === approvals.viewer.toLowerCase();
   return (
     <li className={`claim ${g}`}>
       <div className="when">
@@ -50,6 +60,7 @@ function Row({ c, now, flagAction, unflagAction, switchAction, fees }: {
       <div className="who">
         <span className="avatar" aria-hidden>{initials(c.name)}</span>
         <span>{c.name}{c.freelancer ? <span className="muted"> (freelancer)</span> : null}</span>
+        {c.late ? <span className="tag late" title="Posted with I worked this after the shift had happened">Recorded after</span> : null}
       </div>
       <div className="what">
         <span className="kind">{kind}</span>
@@ -64,6 +75,20 @@ function Row({ c, now, flagAction, unflagAction, switchAction, fees }: {
         ) : timeInstead ? <span className="tag calm">Time instead</span> : c.amountPence > 0 ? money(c.amountPence) : <span className="muted">Free</span>}
       </div>
       <div className="act">
+        {g === "waiting" && approvals && !own && (
+          <div className="approve">
+            <form action={approvals.approveAction}>
+              <input type="hidden" name="claimId" value={c.id} />
+              <button className="primary" title={`${c.name} gets a Slack message`}>Approve</button>
+            </form>
+            <form action={approvals.leaveOutAction}>
+              <input type="hidden" name="claimId" value={c.id} />
+              <button className="danger" title="Same as Leave out of pay">Leave out</button>
+            </form>
+          </div>
+        )}
+        {g === "waiting" && own && <span className="tag">Waiting for the other admin</span>}
+        {g === "waiting" && !approvals && <span className="tag warn">Waiting for approval</span>}
         {g === "flagged" && <div className="flag-reason">Left out of pay: {c.flagReason}</div>}
         {g === "paid" && <span className="tag good">Paid · {c.paidRunId}</span>}
         {g === "dropped" && <span className="tag">{c.status === "withdrawn" ? "Withdrawn" : "Cancelled"}</span>}
@@ -97,8 +122,8 @@ function Row({ c, now, flagAction, unflagAction, switchAction, fees }: {
   );
 }
 
-function Group({ title, note, claims, ...rest }: {
-  title: string; note?: string; claims: Claim[]; now: number; flagAction: FormAction; unflagAction: FormAction; switchAction?: FormAction; fees: SlotFees;
+export function Group({ title, note, claims, ...rest }: {
+  title: string; note?: string; claims: Claim[]; now: number; flagAction: FormAction; unflagAction: FormAction; switchAction?: FormAction; fees: SlotFees; approvals?: Approvals;
 }) {
   if (!claims.length) return null;
   return (
@@ -120,6 +145,7 @@ export function ClaimsList({ claims, now, flagAction, unflagAction, switchAction
   if (!claims.length) return <p className="muted">No claims this month.</p>;
   return (
     <div>
+      <Group title="Waiting for approval" note="recorded after the event; approve them in the list at the top" claims={by("waiting")} {...props} />
       <Group title="Done, to be paid" note={`${money(dueTotal)} so far`} claims={due} {...props} />
       <Group title="Left out of pay" claims={by("flagged")} {...props} />
       <Group title="Coming up" claims={by("upcoming")} {...props} />

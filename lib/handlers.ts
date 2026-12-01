@@ -1,20 +1,23 @@
 /** Slack interaction handling: buttons, forms and the /overtime command. */
 import { after } from "next/server";
 import {
-  afterCancel, afterClaim, afterEdit, afterSwap, afterWithdraw, cancelFreelancerInvite, payRunLinks, postSlotToChannel, publishHome, refreshSlot,
-  sendFreelancerInvite, syncTeamCalendar,
+  afterCancel, afterClaim, afterDecision, afterEdit, afterSwap, afterUnworked, afterWithdraw, afterWorked, approverName, cancelFreelancerInvite, payRunLinks,
+  postSlotToChannel, publishHome, refreshSlot, sendFreelancerInvite, syncApprovalRequest, syncTeamCalendar,
 } from "./actions";
 import { report } from "./report";
-import { isLateWithdrawal, money, offersEarlyFinish, parseFee, type ClaimRefusal } from "./rules";
+import { counts, isLateWithdrawal, money, offersEarlyFinish, parseFee, waitingClaims, type ClaimRefusal } from "./rules";
 import { actorFor, dm, dmEmail, slack } from "./slack";
 import { APPROVER_EMAIL, PAYROLL_SENDER_EMAIL } from "./staff";
 import {
   acceptOffer, approvePayRun, assignFreelancer, cancelSlot, claimSlot, claimsForSlot, removeFreelancer, claimsByIds, claimsForUser, createSlot, declineOffer, editSlot, getClaim, getSlot,
-  CLASH_WARNING, ClashError, markPayRunSent, offerClaim, UserError, withdrawClaim, type Actor,
+  CLASH_WARNING, ClashError, decideApproval, markPayRunSent, offerClaim, pastShiftCutoff, recordWorked, undoWorked, unpaidCompletedClaims, UserError, withdrawClaim,
+  WORKED_TEXT, type Actor,
 } from "./store";
-import { londonParts, monthLabel, prettyDate } from "./time";
+import { londonParts, monthLabel, prettyDate, slotInstants } from "./time";
 import type { Route, Slot, SlotInput } from "./types";
-import { assignModal, giveModal, offerMessage, unassignModal, payRunBlocks, readSlotForm, routeModal, slotLine, slotModal } from "./views";
+import {
+  assignModal, giveModal, offerMessage, unassignModal, payRunBlocks, readSlotForm, routeModal, slotLine, slotModal, workedClashModal, workedRouteModal,
+} from "./views";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Payload = Record<string, any>;
@@ -104,6 +107,27 @@ async function doClaim(p: Payload, actor: Actor, slotId: string, route: Route, c
   await afterClaim(r.slot, r.claim);
 }
 
+/** "I worked this" without a form (free slots, or the poster's tick box on a free slot). */
+async function doWorked(p: Payload, actor: Actor, slotId: string, route: Route, clashConfirmed = false) {
+  const r = await recordWorked(slotId, actor, route, await pastShiftCutoff(), Date.now(), clashConfirmed);
+  if (!r.ok) {
+    if (r.reason === "clash") {
+      const other = r.clashWith ? await getSlot(r.clashWith) : null;
+      const text = `${CLASH_WARNING}${other ? `\nAlready on: *${slotLine(other)}*` : ""}${r.slot ? `\nThis one: *${slotLine(r.slot)}*` : ""}`;
+      await tell(
+        p,
+        text.replace(/\*/g, ""),
+        clashWarningBlocks(text, { actionId: "worked_anyway", value: `${slotId}|${route}`, label: "Yes, record both" }, { actionId: "claim_anyway_no", value: slotId, label: "No, leave it" }),
+      );
+      return;
+    }
+    await tell(p, WORKED_TEXT[r.reason], undefined, clashConfirmed);
+    return;
+  }
+  if (clashConfirmed) await tell(p, `:white_check_mark: Recorded. You're on both.`, undefined, true);
+  await afterWorked(r.slot, r.claim);
+}
+
 async function handleBlockAction(p: Payload) {
   const action = p.actions?.[0];
   if (!action) return;
@@ -111,6 +135,18 @@ async function handleBlockAction(p: Payload) {
   if (action.action_id === "admin_link") return;
   const actor = await actorFor(userId);
   if (!actor) return tell(p, NOT_STAFF);
+
+  // The post form's date changed: show the "I worked this too" box only for today or earlier.
+  if (action.block_id === "date" && p.view?.callback_id === "slot_form" && !p.view.private_metadata) {
+    const today = todayLondon();
+    const chosen: string = action.selected_date ?? today;
+    try {
+      await slack("views.update", { view_id: p.view.id, hash: p.view.hash, view: slotModal(null, chosen, today, chosen) });
+    } catch (e) {
+      report(e, "slot_form.date_redraw"); // the form still works; only the tick box is affected
+    }
+    return;
+  }
 
   try {
     switch (action.action_id) {
@@ -136,6 +172,69 @@ async function handleBlockAction(p: Payload) {
             await tell(p, "Something went wrong claiming. Please try again, or message Sam.").catch((e2) => report(e2, "claim_anyway.tell"));
           }),
         );
+        return;
+      }
+      case "worked": {
+        const slot = await getSlot(action.value);
+        if (!slot) return tell(p, WORKED_TEXT.missing);
+        if (offersEarlyFinish(slot)) {
+          await slack("views.open", { trigger_id: p.trigger_id, view: workedRouteModal(slot, approverName(actor)) });
+          return;
+        }
+        after(() =>
+          doWorked(p, actor, slot.id, "paid").catch(async (e) => {
+            report(e, "worked", { slotId: slot.id });
+            await tell(p, "Something went wrong recording that. Please try again, or message Sam.").catch((e2) => report(e2, "worked.tell"));
+          }),
+        );
+        return;
+      }
+      case "worked_anyway": {
+        const [slotId, route] = String(action.value).split("|");
+        after(() =>
+          doWorked(p, actor, slotId, route === "early_finish" ? "early_finish" : "paid", true).catch(async (e) => {
+            report(e, "worked_anyway", { slotId });
+            await tell(p, "Something went wrong recording that. Please try again, or message Sam.").catch((e2) => report(e2, "worked_anyway.tell"));
+          }),
+        );
+        return;
+      }
+      case "unworked": {
+        const slotId = action.value;
+        after(async () => {
+          try {
+            const { slot, claim } = await undoWorked(slotId, actor);
+            await afterUnworked(slot, claim);
+          } catch (e) {
+            if (e instanceof UserError) await tell(p, e.message);
+            else {
+              report(e, "unworked", { slotId });
+              await tell(p, "Something went wrong. Please try again, or message Sam.");
+            }
+          }
+        });
+        return;
+      }
+      case "approve_late":
+      case "leave_out_late": {
+        const claimId = String(action.value);
+        const decision = action.action_id === "approve_late" ? "approved" : "left_out";
+        after(async () => {
+          try {
+            const claim = await decideApproval(claimId, decision, actor);
+            await afterDecision(claim);
+          } catch (e) {
+            if (e instanceof UserError) {
+              await tell(p, e.message);
+              // Show where it stands now (it may have been decided on the admin page, or undone).
+              const fresh = await getClaim(claimId);
+              if (fresh) await syncApprovalRequest(fresh).catch((e2) => report(e2, "approval.redraw", { claimId }));
+            } else {
+              report(e, `approval.${decision}`, { claimId });
+              await tell(p, "Something went wrong. Please try again, or use the admin page.");
+            }
+          }
+        });
         return;
       }
       case "claim_anyway_no":
@@ -255,7 +354,7 @@ async function handleBlockAction(p: Payload) {
                 },
               ],
             });
-            const forJamie = payRunBlocks(run, claims, payRunLinks(PAYROLL_SENDER_EMAIL, run.id), "jamie");
+            const forJamie = payRunBlocks(run, claims, payRunLinks(PAYROLL_SENDER_EMAIL, run.id), "jamie", waitingClaims(await unpaidCompletedClaims()));
             await dmEmail(PAYROLL_SENDER_EMAIL, forJamie.text, forJamie.blocks);
           } catch (e) {
             if (e instanceof UserError) await tell(p, e.message);
@@ -310,11 +409,16 @@ async function handleViewSubmission(p: Payload): Promise<Record<string, unknown>
     };
     const editingId: string = view.private_metadata;
     try {
+      const now = Date.now();
+      const cutoff = await pastShiftCutoff(now);
       if (editingId) {
-        const { slot, claims } = await editSlot(editingId, input, actor);
+        const { slot, claims } = await editSlot(editingId, input, actor, now, cutoff);
         after(() => afterEdit(slot, claims, actor).catch((e) => report(e, "afterEdit", { slotId: slot.id })));
       } else {
-        const slot = await createSlot(input, actor);
+        const past = !!f.startTime && slotInstants(f.date, f.startTime, f.endTime).startAt <= now;
+        if (f.workedToo && !past) return { response_action: "errors", errors: { workedToo: "That time hasn't happened yet. Untick this and press Claim on the post instead." } };
+        const slot = await createSlot(input, actor, now, cutoff);
+        const recordNow = f.workedToo && !offersEarlyFinish(slot); // free slot: nothing to choose
         after(async () => {
           try {
             await postSlotToChannel(slot);
@@ -323,7 +427,10 @@ async function handleViewSubmission(p: Payload): Promise<Record<string, unknown>
             report(e, "post_to_channel", { slotId: slot.id });
             await dm(actor.userId, `:warning: Your slot was saved but I couldn't post it in the channel: ${slotLine(slot)}. Please tell Jamie.`);
           }
+          if (recordNow) await doWorked({ user: { id: actor.userId } }, actor, slot.id, "paid").catch((e) => report(e, "worked.poster", { slotId: slot.id }));
         });
+        // Paid slot and they worked it: ask Paid or Time instead in the same window.
+        if (f.workedToo && !recordNow) return { response_action: "update", view: workedRouteModal(slot, approverName(actor)) };
       }
       return null;
     } catch (e) {
@@ -345,6 +452,21 @@ async function handleViewSubmission(p: Payload): Promise<Record<string, unknown>
     if (!r.ok && confirming) return { response_action: "update", view: noticeModal("Can't claim", REFUSAL_TEXT[r.reason]) };
     if (!r.ok) return { response_action: "errors", errors: { route: REFUSAL_TEXT[r.reason] } };
     after(() => afterClaim(r.slot, r.claim).catch((e) => report(e, "afterClaim", { claimId: r.claim.id })));
+    return null;
+  }
+
+  if (view.callback_id === "worked_form" || view.callback_id === "worked_clash") {
+    const confirming = view.callback_id === "worked_clash";
+    const [slotId, savedRoute] = String(view.private_metadata).split("|");
+    const route = (confirming ? savedRoute : view.state.values.route?.v?.selected_option?.value ?? "paid") as Route;
+    const r = await recordWorked(slotId, actor, route, await pastShiftCutoff(), Date.now(), confirming);
+    if (!r.ok && r.reason === "clash" && r.slot) {
+      const other = r.clashWith ? await getSlot(r.clashWith) : null;
+      return { response_action: "update", view: workedClashModal(r.slot, route, other, CLASH_WARNING) };
+    }
+    if (!r.ok && confirming) return { response_action: "update", view: noticeModal("Can't record it", WORKED_TEXT[r.reason]) };
+    if (!r.ok) return { response_action: "errors", errors: { route: WORKED_TEXT[r.reason] } };
+    after(() => afterWorked(r.slot, r.claim).catch((e) => report(e, "afterWorked", { claimId: r.claim.id })));
     return null;
   }
 
@@ -386,6 +508,8 @@ async function handleViewSubmission(p: Payload): Promise<Record<string, unknown>
         if (!assigning) {
           await cancelFreelancerInvite(claim);
           text = `${claim.name} is off *${slotLine(slot)}*, and the space is open again.${claim.email ? " Their calendar invite has been cancelled." : ""}`;
+        } else if (claim.email && slot.pastShift) {
+          text = `:busts_in_silhouette: ${claim.name} (freelancer) is down as having worked *${slotLine(slot)}*. It's already happened, so no calendar invite was sent. They're paid outside the overtime payroll.`;
         } else if (claim.email) {
           const sent = await sendFreelancerInvite(slot, claim, actor.userId);
           text = `:busts_in_silhouette: ${claim.name} (freelancer) is down for *${slotLine(slot)}*.${sent ? ` A calendar invite has gone to ${claim.email} from your calendar.` : ""} They're paid outside the overtime payroll.`;
@@ -437,7 +561,7 @@ export async function handleCommand(form: URLSearchParams): Promise<Record<strin
     const upcoming = mine.filter((c) => c.status === "confirmed" && c.endAt > now);
     const month = londonParts(now).date.slice(0, 7);
     const earned = mine
-      .filter((c) => c.date.startsWith(month) && !c.flagged && (c.status === "completed" || (c.status === "confirmed" && c.endAt <= now)))
+      .filter((c) => c.date.startsWith(month) && counts(c) && (c.status === "completed" || (c.status === "confirmed" && c.endAt <= now)))
       .reduce((n, c) => n + c.amountPence, 0);
     after(() => publishHome(userId, actor).catch((e) => report(e, "home.publish")));
     return {

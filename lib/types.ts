@@ -37,7 +37,15 @@ export interface Slot extends SlotInput {
   unclaimedAlertAt: number | null;
   /** The slot's updatedAt last written to the shared team calendar (missing on older slots). */
   teamCalendarSyncedAt?: number | null;
+  /**
+   * Posted after it happened (Sam, 1 Dec 2026): marked "Already worked" with only an "I worked this" button.
+   * No reminders or reposts, and the 15-minute check never closes it (missing on older slots).
+   */
+  pastShift?: boolean;
 }
+
+/** Late-recorded paid shifts wait for Sam (or Jamie for Sam's own) before they count (Jamie, 1 Dec 2026). */
+export type Approval = "waiting" | "approved" | "left_out";
 
 export interface Claim {
   id: string; // `${slotId}_${userId}`
@@ -72,6 +80,14 @@ export interface Claim {
   invitedBy?: string | null;
   /** Set on the old claim when someone else took it over. */
   swappedTo?: string | null;
+  /** Recorded with "I worked this" on a slot posted after the event (missing on older claims). */
+  late?: boolean;
+  /** Only on late paid shifts; null or missing means it counts as usual. */
+  approval?: Approval | null;
+  decidedBy?: string | null;
+  decidedAt?: number | null;
+  /** The approval DM to Sam or Jamie, so it can be updated when it's decided anywhere. */
+  approvalMsg?: { channel: string; ts: string } | null;
 }
 
 export interface PayRun {

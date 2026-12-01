@@ -6,15 +6,15 @@
 import { adminLink } from "./admin-link";
 import { deleteEvent, deleteInvite, deleteTeamEvent, isBusy, teamCalendarId, upsertEvent, upsertInvite, upsertTeamEvent } from "./calendar";
 import { appUrl, report } from "./report";
-import { calendarWindow, timeInsteadLabel } from "./rules";
+import { approverFor, calendarWindow, timeInsteadLabel } from "./rules";
 import { dm, dmEmail, overtimeChannel, slack } from "./slack";
-import { OPS_ALERT_EMAIL, staffByEmail } from "./staff";
+import { APPROVER_EMAIL, OPS_ALERT_EMAIL, PAYROLL_SENDER_EMAIL, staffByEmail } from "./staff";
 import { claimsForSlot, claimsForUser, getSlot, liveSlots, updateClaimFields, updateSlotFields, type Actor } from "./store";
 import type { Claim, Slot } from "./types";
-import { claimConfirmation, homeView, routeSwitchMessage, slotLine, slotMessage } from "./views";
+import { approvalMessage, claimConfirmation, decisionMessage, homeView, routeSwitchMessage, slotLine, slotMessage, workedConfirmation } from "./views";
 
 export async function postSlotToChannel(slot: Slot): Promise<Slot> {
-  const msg = slotMessage(slot, [], appUrl());
+  const msg = slotMessage(slot, await claimsForSlot(slot.id), appUrl()); // someone may already have pressed "I worked this"
   const res = await slack<{ ts: string; channel: string }>("chat.postMessage", { channel: overtimeChannel(), ...msg });
   await updateSlotFields(slot.id, { channel: res.channel, messageTs: res.ts });
   return { ...slot, channel: res.channel, messageTs: res.ts };
@@ -114,6 +114,14 @@ export async function afterEdit(slot: Slot, claims: Claim[], actor: Actor) {
       if (c.email && c.invitedBy) await sendFreelancerInvite(slot, c, actor.userId);
       continue; // not on Slack
     }
+    if (c.late) {
+      // Past shifts never go on personal calendars; the approval DM follows the new details.
+      await safe("approval.sync", () => syncApprovalRequest(c), { claimId: c.id });
+      await safe("home.publish", () => publishHome(c.userId));
+      if (c.userId !== actor.userId)
+        await safe("dm.slot_changed", () => dm(c.userId, `:pencil2: ${actor.name} changed a shift you recorded. It's now: *${slotLine(slot)}*.`));
+      continue;
+    }
     await syncCalendar(slot, c);
     if (c.userId !== actor.userId)
       await safe("dm.slot_changed", () =>
@@ -129,6 +137,12 @@ export async function afterCancel(slot: Slot, claims: Claim[], actor: Actor) {
       await cancelFreelancerInvite(c);
       continue;
     }
+    if (c.late) {
+      await safe("approval.sync", () => syncApprovalRequest(c), { claimId: c.id });
+      await safe("dm.slot_cancelled", () => dm(c.userId, `:x: ${actor.name} cancelled *${slotLine(slot)}*, which you'd recorded, so nothing is owed for it.`));
+      await safe("home.publish", () => publishHome(c.userId));
+      continue;
+    }
     await removeCalendar(c);
     await safe("dm.slot_cancelled", () => dm(c.userId, `:x: ${actor.name} cancelled *${slotLine(slot)}*. It's been taken off your calendar, and nothing is owed for it.`));
     await safe("home.publish", () => publishHome(c.userId));
@@ -137,8 +151,61 @@ export async function afterCancel(slot: Slot, claims: Claim[], actor: Actor) {
 
 /** An admin switched a shift between Paid and Time instead: calendar, post, Home tab and a DM to the person. */
 export async function afterRouteSwitch(slot: Slot, claim: Claim, actor: Actor) {
-  await Promise.all([syncCalendar(slot, claim), refreshSlot(slot.id)]);
+  await Promise.all([claim.late ? syncApprovalRequest(claim) : syncCalendar(slot, claim), refreshSlot(slot.id)]);
   await safe("dm.route_switched", () => dm(claim.userId, routeSwitchMessage(slot, claim, actor.name)));
+  await safe("home.publish", () => publishHome(claim.userId));
+}
+
+// ---------- overtime already worked (Sam, 1 Dec 2026) ----------
+
+/** Who approves this person's late shift: Sam, or Jamie for Sam's own. */
+export function approverEmailFor(claim: Pick<Claim, "email">): string {
+  return approverFor(claim.email, APPROVER_EMAIL, PAYROLL_SENDER_EMAIL);
+}
+
+export function approverName(claim: Pick<Claim, "email">): string {
+  return staffByEmail(approverEmailFor(claim))?.name ?? "Sam";
+}
+
+/**
+ * Keep the approval DM in step with the claim: send it when a shift starts waiting, redraw it when it's decided,
+ * undone, cancelled or edited. The message's place is stored on the claim so it's sent once.
+ */
+export async function syncApprovalRequest(claim: Claim) {
+  if (claim.freelancer || !claim.late) return;
+  const msg = approvalMessage(null, claim);
+  if (claim.approvalMsg) {
+    await slack("chat.update", { channel: claim.approvalMsg.channel, ts: claim.approvalMsg.ts, ...msg });
+    return;
+  }
+  if (claim.approval !== "waiting") return;
+  const res = await dmEmail(approverEmailFor(claim), msg.text, msg.blocks);
+  await updateClaimFields(claim.id, { approvalMsg: { channel: res.channel, ts: res.ts } });
+}
+
+/** Someone pressed "I worked this": post, team calendar, their DM and Home tab, and the approval DM if it's paid. */
+export async function afterWorked(slot: Slot, claim: Claim) {
+  await Promise.all([
+    refreshSlot(slot.id),
+    safe("dm.worked_confirm", () => dm(claim.userId, workedConfirmation(slot, claim, approverName(claim)))),
+    safe("approval.request", () => syncApprovalRequest(claim), { claimId: claim.id }),
+  ]);
+  await safe("home.publish", () => publishHome(claim.userId));
+}
+
+export async function afterUnworked(slot: Slot, claim: Claim) {
+  await Promise.all([
+    refreshSlot(slot.id),
+    safe("approval.sync", () => syncApprovalRequest(claim), { claimId: claim.id }),
+    safe("dm.unworked", () => dm(claim.userId, `You've taken yourself off *${slotLine(slot)}*.`)),
+  ]);
+  await safe("home.publish", () => publishHome(claim.userId));
+}
+
+/** Approved or left out: redraw the approval DM, tell the person, update their Home tab. */
+export async function afterDecision(claim: Claim) {
+  await safe("approval.sync", () => syncApprovalRequest(claim), { claimId: claim.id });
+  await safe("dm.decision", () => dm(claim.userId, decisionMessage(claim)), { claimId: claim.id });
   await safe("home.publish", () => publishHome(claim.userId));
 }
 

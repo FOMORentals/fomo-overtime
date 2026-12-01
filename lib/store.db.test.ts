@@ -196,10 +196,79 @@ test("database rules", { skip: !enabled && "set FIRESTORE_EMULATOR_HOST to run" 
     await assert.rejects(store.assignFreelancer(s.id, "Eden", louis, now, "eden@example.com"), /already on this slot/);
   });
 
+  await t.test("already worked: post a past shift, each person records their own, paid ones wait for approval", async () => {
+    const later = londonToUtc("2026-11-25", "10:00");
+    const cutoff = await store.pastShiftCutoff(later);
+    assert.equal(cutoff, "2026-11-05", "the day the last summary sent to payroll was made");
+    const past = { ...base, date: "2026-11-25", startTime: "07:30", endTime: "08:00", spaces: 2 };
+    await assert.rejects(store.createSlot(past, louis, later), /already passed/, "no cut-off given: refused as before");
+    await assert.rejects(store.createSlot({ ...past, date: "2026-11-04" }, louis, later, cutoff), /sort it out with Sam/);
+    const slot = await store.createSlot(past, louis, later, cutoff);
+    assert.equal(slot.pastShift, true);
+    const future = await store.createSlot({ ...base, date: "2026-11-26" }, louis, later, cutoff);
+    assert.equal(future.pastShift, undefined, "future slots work exactly as now");
+    assert.equal((await store.recordWorked(future.id, people[0], "paid", cutoff, later)).ok, false);
+
+    const a = await store.recordWorked(slot.id, people[0], "paid", cutoff, later);
+    assert.ok(a.ok && a.claim.approval === "waiting" && a.claim.status === "completed" && a.claim.late);
+    const b = await store.recordWorked(slot.id, people[1], "early_finish", cutoff, later);
+    assert.ok(b.ok && b.claim.approval === null && b.claim.amountPence === 0, "time instead counts straight away");
+    const c = await store.recordWorked(slot.id, people[2], "paid", cutoff, later);
+    assert.equal(!c.ok && c.reason, "full", "people needed caps presses");
+    assert.equal((await store.recordWorked(slot.id, people[0], "paid", cutoff, later)).ok, false, "only once each");
+
+    // Waiting shifts aren't paid at month end and are listed separately.
+    const { payableClaims, waitingClaims } = await import("./rules");
+    const unpaid = await store.unpaidCompletedClaims();
+    assert.ok(!payableClaims(unpaid).some((x) => x.id === a.claim.id));
+    assert.ok(waitingClaims(unpaid).some((x) => x.id === a.claim.id));
+    assert.deepEqual((await store.claimsWaitingApproval()).map((x) => x.id), [a.claim.id]);
+
+    // The 15-minute check doesn't close it; the poster can still edit while nobody is approved.
+    await store.completeSlotIfDone(slot.id, later);
+    assert.equal((await store.getSlot(slot.id))?.status, "full");
+    await assert.rejects(store.editSlot(slot.id, { ...past, startTime: "23:30", endTime: "00:00" }, louis, later, cutoff), /in the past/);
+    const edited = await store.editSlot(slot.id, { ...past, spaces: 3 }, louis, later, cutoff);
+    assert.equal(edited.slot.status, "open", "raising people needed lets someone missed press it");
+
+    // Nobody approves their own; undo works until it's decided.
+    const samSlot = await store.createSlot({ ...past, startTime: "06:00", endTime: "06:30", spaces: 1 }, louis, later, cutoff);
+    const mine = await store.recordWorked(samSlot.id, sam, "paid", cutoff, later);
+    assert.ok(mine.ok);
+    await assert.rejects(store.decideApproval(mine.claim.id, "approved", sam, later), /your own/);
+    await assert.rejects(store.decideApproval(a.claim.id, "approved", people[3], later), /Only Sam or Jamie/);
+    const jamie = { ...sam, userId: "UJAMIE", email: "jamie@fomorentals.co.uk", name: "Jamie" };
+    assert.equal((await store.decideApproval(mine.claim.id, "left_out", jamie, later)).flagged, true);
+    const approved = await store.decideApproval(a.claim.id, "approved", sam, later);
+    assert.equal(approved.approval, "approved");
+    await assert.rejects(store.decideApproval(a.claim.id, "approved", sam, later), /Already approved/);
+    await assert.rejects(store.undoWorked(slot.id, people[0], later), /already dealt with/);
+    await assert.rejects(store.editSlot(slot.id, past, louis, later, cutoff), /already been approved/);
+    await assert.rejects(store.cancelSlot(slot.id, louis, later), /already been approved/);
+    assert.ok(payableClaims(await store.unpaidCompletedClaims()).some((x) => x.id === a.claim.id), "approved: in the next summary");
+
+    // Undo before approval frees the space.
+    const u = await store.undoWorked(slot.id, people[1], later);
+    assert.equal(u.claim.status, "withdrawn");
+    assert.equal((await store.getSlot(slot.id))?.claimedCount, 1);
+
+    // Freelancers can go on a past slot (£0, no approval); a left-out shift put back in pay is approved.
+    const f = await store.assignFreelancer(slot.id, "Eden", louis, later);
+    assert.ok(f.claim.approval === null && f.claim.status === "completed");
+    await store.setClaimFlag(mine.claim.id, false, null, jamie);
+    assert.equal((await store.getClaim(mine.claim.id))?.approval, "approved");
+
+    // Cancel before anyone is approved cancels everyone on it.
+    const other = await store.createSlot({ ...past, startTime: "05:00", endTime: "05:30" }, louis, later, cutoff);
+    await store.recordWorked(other.id, people[4], "paid", cutoff, later);
+    const cancelled = await store.cancelSlot(other.id, louis, later);
+    assert.deepEqual(cancelled.claims.map((x) => x.status), ["cancelled"]);
+  });
+
   await t.test("every change is in the audit log", async () => {
     const snap = await db().collection("ot_audit").get();
     const actions = new Set(snap.docs.map((d) => d.data().action));
-    for (const a of ["slot.create", "claim.create", "claim.withdraw", "slot.edit", "slot.cancel", "claim.complete", "payrun.create", "payrun.approve", "payrun.sent", "claim.offer", "claim.offer_decline", "claim.swap", "claim.assign_freelancer", "claim.remove_freelancer", "claim.switch_route"])
+    for (const a of ["slot.create", "claim.create", "claim.withdraw", "slot.edit", "slot.cancel", "claim.complete", "payrun.create", "payrun.approve", "payrun.sent", "claim.offer", "claim.offer_decline", "claim.swap", "claim.assign_freelancer", "claim.remove_freelancer", "claim.switch_route", "claim.worked", "claim.unworked", "claim.approve", "claim.leave_out"])
       assert.ok(actions.has(a), a);
   });
 

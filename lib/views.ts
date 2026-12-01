@@ -1,5 +1,5 @@
 /** Slack Block Kit layouts. Pure functions (tested in views.test.ts). */
-import { money, offersEarlyFinish, pairedSlotWarnings, spacesLeft, timeInsteadLabel, totalsByPerson } from "./rules";
+import { counts, money, offersEarlyFinish, pairedSlotWarnings, spacesLeft, timeInsteadLabel, totalsByPerson } from "./rules";
 import { addMinutesToTime, londonParts, monthLabel, parseTime, prettyDate } from "./time";
 import { SLOT_KINDS, SLOT_MINUTES, type Claim, type PayRun, type Slot } from "./types";
 
@@ -21,6 +21,7 @@ export function slotLine(s: Slot): string {
 }
 
 export function slotMessage(s: Slot, claims: Claim[], appUrl: string): { text: string; blocks: Block[] } {
+  if (s.pastShift) return pastSlotMessage(s, claims);
   const active = claims.filter((c) => c.status === "confirmed" || c.status === "completed");
   const closed = s.status === "cancelled" || s.status === "completed";
   const head = s.status === "cancelled" ? `~${slotLine(s)}~  *CANCELLED*` : `*${slotLine(s)}*`;
@@ -64,11 +65,143 @@ export function slotMessage(s: Slot, claims: Claim[], appUrl: string): { text: s
   return { text: slotLine(s).replace(/\*/g, ""), blocks };
 }
 
+/**
+ * An "Already worked" post (Sam, 1 Dec 2026): only "I worked this" (and Undo for your own), no Claim, Give away or
+ * Withdraw. It stays open for presses; the 15-minute check never closes it.
+ */
+export function pastSlotMessage(s: Slot, claims: Claim[]): { text: string; blocks: Block[] } {
+  const active = claims.filter((c) => c.status === "confirmed" || c.status === "completed");
+  const cancelled = s.status === "cancelled";
+  const head = cancelled ? `~${slotLine(s)}~  *CANCELLED*` : `*${slotLine(s)}*`;
+  const lines = [":rewind: *Already worked* (recorded after the event)", head];
+  if (s.details) lines.push(esc(s.details));
+  const left = spacesLeft(s);
+  const who = active.map((c) => `${c.freelancer ? `${esc(c.name)} (freelancer)` : `<@${c.userId}>`}${c.route === "early_finish" ? ` (${timeInsteadLabel(s)})` : ""}`).join(", ");
+  let status: string;
+  if (cancelled) status = "Cancelled";
+  else if (!active.length) status = `Did you work it? Press *I worked this* (${s.spaces} ${s.spaces === 1 ? "person" : "people"})`;
+  else status = `Worked by ${who}${left > 0 ? `. *${left} of ${s.spaces} still to press I worked this*` : ""}`;
+  const blocks: Block[] = [
+    { type: "section", text: { type: "mrkdwn", text: lines.join("\n") } },
+    { type: "context", elements: [{ type: "mrkdwn", text: `${status}  ·  posted by <@${s.postedBy}>` }] },
+  ];
+  if (!cancelled) {
+    const elements: Block[] = [];
+    if (left > 0) elements.push({ type: "button", style: "primary", text: { type: "plain_text", text: "I worked this" }, action_id: "worked", value: s.id });
+    if (active.some((c) => !c.freelancer)) elements.push({ type: "button", text: { type: "plain_text", text: "Undo mine" }, action_id: "unworked", value: s.id });
+    elements.push({
+      type: "overflow",
+      action_id: "manage",
+      options: [
+        { text: { type: "plain_text", text: "Edit" }, value: `edit:${s.id}` },
+        ...(left > 0 ? [{ text: { type: "plain_text", text: "Assign to a freelancer" }, value: `assign:${s.id}` }] : []),
+        ...(active.some((c) => c.freelancer) ? [{ text: { type: "plain_text", text: "Remove freelancer" }, value: `unassign:${s.id}` }] : []),
+        { text: { type: "plain_text", text: "Cancel slot" }, value: `cancel:${s.id}` },
+      ],
+    });
+    blocks.push({ type: "actions", elements });
+  }
+  return { text: `Already worked: ${slotLine(s)}`.replace(/\*/g, ""), blocks };
+}
+
+/** "I worked this" on a paid slot: Paid (needs Sam's OK) or Time instead, as when claiming. */
+export function workedRouteModal(s: Slot, approverName: string): Block {
+  return {
+    type: "modal",
+    callback_id: "worked_form",
+    private_metadata: s.id,
+    title: { type: "plain_text", text: "I worked this" },
+    submit: { type: "plain_text", text: "Record it" },
+    close: { type: "plain_text", text: "Back" },
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: `*${slotLine(s)}*` } },
+      {
+        type: "input",
+        block_id: "route",
+        label: { type: "plain_text", text: "How did you do it?" },
+        element: {
+          type: "radio_buttons",
+          action_id: "v",
+          initial_option: { text: { type: "mrkdwn", text: `*Paid overtime* (${money(s.feePence)})` }, value: "paid" },
+          options: [
+            { text: { type: "mrkdwn", text: `*Paid overtime* (${money(s.feePence)})` }, value: "paid" },
+            {
+              text: { type: "mrkdwn", text: s.leaveEarlyAt ? `*Worked the time instead*: left at *${s.leaveEarlyAt}*, no extra pay` : "*Worked the time instead*: took the time back, no extra pay" },
+              value: "early_finish",
+            },
+          ],
+        },
+        hint: { type: "plain_text", text: `Paid overtime recorded after the event counts once ${approverName} approves it.` },
+      },
+    ],
+  };
+}
+
+/** Overlap warning before recording a past shift. */
+export function workedClashModal(slot: Slot, route: string, other: Slot | null, warning: string): Block {
+  return {
+    type: "modal",
+    callback_id: "worked_clash",
+    private_metadata: `${slot.id}|${route}`,
+    title: { type: "plain_text", text: "Already booked" },
+    submit: { type: "plain_text", text: "Yes, record both" },
+    close: { type: "plain_text", text: "No, leave it" },
+    blocks: [{ type: "section", text: { type: "mrkdwn", text: `:warning: ${warning}${other ? `\nAlready on: *${slotLine(other)}*` : ""}\nThis one: *${slotLine(slot)}*` } }],
+  };
+}
+
+/** DM to the person once they've pressed "I worked this". */
+export function workedConfirmation(s: Slot, c: Claim, approverName: string): string {
+  const parts = [`:white_check_mark: Recorded: you worked *${slotLine(s)}*.`];
+  if (c.route === "early_finish") parts.push(s.leaveEarlyAt ? `You worked the time and left at ${s.leaveEarlyAt} (no extra pay).` : "You worked the time instead of being paid (no extra pay).");
+  if (c.approval === "waiting") parts.push(`${money(c.amountPence)} counts once ${approverName} approves it. It shows as *waiting for approval* on your Home tab until then, and I'll message you when it's done.`);
+  else if (c.amountPence > 0) parts.push(`${money(c.amountPence)} is in your overtime for ${monthLabel(s.date.slice(0, 7))}.`);
+  parts.push("Pressed it by mistake? Press *Undo mine* on the post.");
+  return parts.join("\n");
+}
+
+/** The approval DM to Sam (or Jamie for Sam's own). Redrawn whenever its state changes. */
+export function approvalMessage(s: Pick<Slot, "id"> | null, c: Claim): { text: string; blocks: Block[] } {
+  void s;
+  const what = `${esc(c.name)} recorded *${prettyDate(c.date)} ${londonParts(c.startAt).time} · ${esc(c.slotLabel)}* after the event, as paid overtime (${money(c.amountPence)}).`;
+  const gone = c.status !== "confirmed" && c.status !== "completed";
+  let state: string | null = null;
+  if (gone) state = `:leftwards_arrow_with_hook: ${c.status === "cancelled" ? "The slot was cancelled" : `${esc(c.name)} undid it`}, so there's nothing to approve.`;
+  else if (c.approval === "approved") state = `:white_check_mark: Approved by ${esc(c.decidedBy ?? "an admin")}. It's in the next month-end summary.`;
+  else if (c.approval === "left_out") state = `:no_entry_sign: Left out of pay by ${esc(c.decidedBy ?? "an admin")}.`;
+  else if (c.approval !== "waiting") state = c.route === "early_finish" ? "It's now time instead (no extra pay), so it doesn't need approval." : "It no longer needs approval.";
+  const blocks: Block[] = [{ type: "section", text: { type: "mrkdwn", text: `:rewind: ${what}` } }];
+  if (state) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: state }] });
+  else {
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: "It doesn't count until you approve it. Anything still waiting at month end is listed under *Still to approve* and goes in the next summary once approved." }] });
+    blocks.push({
+      type: "actions",
+      elements: [
+        { type: "button", style: "primary", text: { type: "plain_text", text: "Approve" }, action_id: "approve_late", value: c.id },
+        { type: "button", style: "danger", text: { type: "plain_text", text: "Leave out" }, action_id: "leave_out_late", value: c.id },
+      ],
+    });
+  }
+  return { text: `Approve overtime: ${c.name}, ${c.slotLabel}, ${money(c.amountPence)}`, blocks };
+}
+
+/** DM to the person when their late shift is approved or left out. */
+export function decisionMessage(c: Claim): string {
+  const shift = `*${prettyDate(c.date)} · ${esc(c.slotLabel)}*`;
+  return c.approval === "approved"
+    ? `:white_check_mark: ${esc(c.decidedBy ?? "Sam")} approved your overtime on ${shift}. ${money(c.amountPence)} is in your overtime for ${monthLabel(c.date.slice(0, 7))}.`
+    : `:no_entry_sign: ${esc(c.decidedBy ?? "Sam")} left your overtime on ${shift} out of pay. Message them if you think that's wrong.`;
+}
+
 function opt(text: string, value = text) {
   return { text: { type: "plain_text", text }, value };
 }
 
-export function slotModal(existing: Slot | null, defaultDate: string): Block {
+/**
+ * The post form. `today` (London) decides whether the "I worked this too" tick box shows: only on a new post
+ * whose date is today or earlier (the date picker redraws the form when it changes).
+ */
+export function slotModal(existing: Slot | null, defaultDate: string, today = defaultDate, chosenDate = existing?.date ?? defaultDate): Block {
   const v = existing;
   const input = (block_id: string, label: string, element: Block, optional = false, hint?: string) => ({
     type: "input",
@@ -93,7 +226,7 @@ export function slotModal(existing: Slot | null, defaultDate: string): Block {
         initial_option: opt(v?.kind ?? "Early opening"),
       }),
       input("title", "Client / job", { type: "plain_text_input", initial_value: v?.title ?? "", placeholder: { type: "plain_text", text: "e.g. Andrew Berekdar" } }),
-      input("date", "Date", { type: "datepicker", initial_date: v?.date ?? defaultDate }),
+      { ...input("date", "Date", { type: "datepicker", initial_date: v?.date ?? defaultDate }, false, v?.pastShift ? "Already worked: the time has to be in the past." : "A shift that's already happened can be posted too."), dispatch_action: !v },
       input("startTime", "Time", { type: "plain_text_input", initial_value: v?.startTime ?? "", placeholder: { type: "plain_text", text: "e.g. 05:40 or 17:35" } }, false, "24-hour clock, to the minute."),
       input("fee", "Fee", { type: "plain_text_input", initial_value: v ? (v.feePence ? String(v.feePence / 100) : "Free") : "25" }, false, "Pounds, e.g. 25, or Free"),
       input("spaces", "People needed", { type: "number_input", is_decimal_allowed: false, min_value: "1", max_value: "10", initial_value: String(v?.spaces ?? 1) }),
@@ -105,6 +238,17 @@ export function slotModal(existing: Slot | null, defaultDate: string): Block {
         "Anyone claiming a paid slot can choose to work the time instead of being paid. For slots before 9am you can add the time they'd leave.",
       ),
       input("details", "Notes", { type: "plain_text_input", multiline: true, initial_value: v?.details ?? "" }, true),
+      ...(!v && chosenDate <= today
+        ? [
+            input(
+              "workedToo",
+              "Already happened?",
+              { type: "checkboxes", options: [{ text: { type: "mrkdwn", text: "*I worked this too*" }, value: "yes" }] },
+              true,
+              "If the time has passed, it's posted as already worked. Tick this if you were on it; anyone else on it presses I worked this on the post.",
+            ),
+          ]
+        : []),
     ],
   };
 }
@@ -125,6 +269,7 @@ export function readSlotForm(values: Record<string, Record<string, any>>) {
     spaces: Number(g("spaces")?.value ?? 1),
     leaveEarlyAtRaw: (g("leaveEarlyAt")?.value ?? "").trim(),
     leaveEarlyAt: parseTime(g("leaveEarlyAt")?.value),
+    workedToo: (g("workedToo")?.selected_options ?? []).some((o: { value: string }) => o.value === "yes"),
   };
 }
 
@@ -299,7 +444,10 @@ export function roundupMessage(week: Slot[], claims: Claim[]): { text: string; b
     const left = Math.max(0, s.spaces - on.length);
     open += left;
     const who = on.map((c) => c.name).join(", ");
-    const state = left > 0 ? `*OPEN${s.spaces > 1 ? ` (${left} of ${s.spaces})` : ""}*${who ? ` · ${who}` : ""}` : who;
+    const state = s.pastShift
+      ? `already worked${who ? ` · ${who}` : ""}`
+      : left > 0 ? `*OPEN${s.spaces > 1 ? ` (${left} of ${s.spaces})` : ""}*${who ? ` · ${who}` : ""}` : who;
+    if (s.pastShift) open -= left;
     return `• ${slotLine(s)} · ${state}`;
   });
   const footer = open
@@ -312,7 +460,11 @@ export function roundupMessage(week: Slot[], claims: Claim[]): { text: string; b
 function claimLine(c: Claim, showPay = true) {
   const p = londonParts(c.startAt);
   const pay = c.route === "early_finish" ? "time instead" : money(c.amountPence);
-  const state = c.paidRunId ? "paid" : c.flagged ? `flagged: ${c.flagReason ?? ""}` : c.status === "completed" ? "done" : "upcoming";
+  const state = c.paidRunId
+    ? "paid"
+    : c.approval === "waiting" ? "waiting for approval"
+    : c.flagged ? `left out: ${c.flagReason ?? ""}`
+    : c.status === "completed" ? (c.late ? "done, recorded after" : "done") : "upcoming";
   return `• ${prettyDate(c.date)} ${p.time} · ${esc(c.slotLabel)}${showPay ? ` · ${pay}` : ""} · _${state}_`;
 }
 
@@ -346,11 +498,12 @@ export function homeView(opts: {
     { type: "section", text: { type: "mrkdwn", text: "*Earnings*" } },
   ];
   for (const m of months) {
-    const list = counted.filter((c) => c.date.slice(0, 7) === m && !c.flagged);
+    const list = counted.filter((c) => c.date.slice(0, 7) === m && counts(c));
     const total = list.reduce((n, c) => n + c.amountPence, 0);
     const pending = upcoming.filter((c) => c.date.slice(0, 7) === m).reduce((n, c) => n + c.amountPence, 0);
-    const extra = pending ? ` (+ ${money(pending)} booked)` : "";
-    blocks.push({ type: "section", text: { type: "mrkdwn", text: `*${monthLabel(m)}*: ${total ? money(total) : "£0"}${extra}` } });
+    const waiting = counted.filter((c) => c.date.slice(0, 7) === m && c.approval === "waiting").reduce((n, c) => n + c.amountPence, 0);
+    const extra = [pending ? `+ ${money(pending)} booked` : "", waiting ? `+ ${money(waiting)} waiting for approval` : ""].filter(Boolean).join(", ");
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: `*${monthLabel(m)}*: ${total ? money(total) : "£0"}${extra ? ` (${extra})` : ""}` } });
     const done = counted.filter((c) => c.date.slice(0, 7) === m);
     if (done.length) blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: done.map((c) => claimLine(c)).join("\n").slice(0, 2900) }] });
   }
@@ -373,10 +526,13 @@ export function payRunBlocks(
   claims: Claim[],
   links: { admin: string; csv: string },
   forWho: "sam" | "jamie" | "done",
+  /** Late paid shifts still waiting for approval: listed, not in the totals (Sam, 1 Dec 2026). */
+  waiting: Claim[] = [],
 ): { text: string; blocks: Block[] } {
   const totals = totalsByPerson(claims);
   const warnings = pairedSlotWarnings(claims);
-  const lines = totals.map((t) => `*${t.name}: ${money(t.totalPence)}*\n${t.claims.map((c) => `   ${prettyDate(c.date)} · ${esc(c.slotLabel)} · ${money(c.amountPence)}`).join("\n")}`);
+  const late = (c: Claim) => (c.late ? " · _recorded after the event_" : "");
+  const lines = totals.map((t) => `*${t.name}: ${money(t.totalPence)}*\n${t.claims.map((c) => `   ${prettyDate(c.date)} · ${esc(c.slotLabel)} · ${money(c.amountPence)}${late(c)}`).join("\n")}`);
   const title = `Overtime for ${monthLabel(run.id)} payroll: ${money(run.totalPence)} total`;
   const blocks: Block[] = [
     { type: "header", text: { type: "plain_text", text: title.slice(0, 150) } },
@@ -389,6 +545,17 @@ export function payRunBlocks(
         type: "mrkdwn",
         text: `:warning: *Check these* (two paid slots within an hour, normally only one is paid):\n${warnings
           .map((w) => `• ${w.a.name}: ${esc(w.a.slotLabel)} and ${esc(w.b.slotLabel)} on ${prettyDate(w.a.date)}`)
+          .join("\n")}`.slice(0, 2900),
+      },
+    });
+  }
+  if (waiting.length && forWho !== "done") {
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: `:hourglass_flowing_sand: *Still to approve* (recorded after the event, not in the totals; once approved they go in the next summary):\n${waiting
+          .map((c) => `• ${esc(c.name)}: ${prettyDate(c.date)} · ${esc(c.slotLabel)} · ${money(c.amountPence)}`)
           .join("\n")}`.slice(0, 2900),
       },
     });

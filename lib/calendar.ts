@@ -108,7 +108,8 @@ const BASIL = "10";
 export function teamEventBody(slot: Slot, claims: Claim[], appUrl: string) {
   const active = claims.filter((c) => c.status === "confirmed" || c.status === "completed");
   const names = active.map((c) => c.name + (c.freelancer ? " (freelancer)" : "") + (c.route === "early_finish" ? (slot.leaveEarlyAt ? ` (leaves ${slot.leaveEarlyAt})` : " (time instead)") : ""));
-  const open = Math.max(0, slot.spaces - active.length);
+  // An "Already worked" slot is green with names, never "OPEN" (Sam, 1 Dec 2026).
+  const open = slot.pastShift ? 0 : Math.max(0, slot.spaces - active.length);
   const what = `${slot.kind}${slot.title ? ` · ${slot.title}` : ""}`;
   const prefix = open > 0 && slot.status !== "completed" ? (slot.spaces > 1 ? `OPEN (${open} of ${slot.spaces})` : "OPEN") : "";
   const summary = [prefix, names.join(", "), what].filter(Boolean).join(" · ");
@@ -117,6 +118,7 @@ export function teamEventBody(slot: Slot, claims: Claim[], appUrl: string) {
     description: [
       slotLine(slot).replace(/\*/g, ""),
       slot.details,
+      slot.pastShift ? "Recorded after the event." : "",
       open > 0 ? "Claim it in Slack: #rentals_overtime or the Overtime app's Home tab." : "",
       `Posted by ${slot.postedByName}. ${appUrl}`,
     ]

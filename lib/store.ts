@@ -7,10 +7,13 @@
 import { randomUUID } from "node:crypto";
 import { FieldValue, type Transaction } from "firebase-admin/firestore";
 import { COL, db } from "./firestore";
-import { amountFor, canClaim, canOffer, canSwitchRoute, offersEarlyFinish, spacesLeft, statusAfterCount, validateSlotInput, type ClaimRefusal, type OfferRefusal, type SwitchRefusal } from "./rules";
-import { slotInstants } from "./time";
+import {
+  amountFor, canClaim, canOffer, canRecordWorked, canSwitchRoute, isDecided, needsApproval, offersEarlyFinish, pastCutoff, spacesLeft, statusAfterCount,
+  validatePastSlot, validateSlotInput, type ClaimRefusal, type OfferRefusal, type SwitchRefusal, type WorkedRefusal,
+} from "./rules";
+import { londonParts, slotInstants } from "./time";
 import { slotLabel } from "./labels";
-import type { Claim, PayRun, Route, Slot, SlotInput } from "./types";
+import type { Approval, Claim, PayRun, Route, Slot, SlotInput } from "./types";
 
 export interface Actor {
   userId: string; // Slack user id, or "web:<email>" for the admin page, or "system"
@@ -97,6 +100,22 @@ export async function claimsInMonth(month: string): Promise<Claim[]> {
   return snap.docs.map((d) => ({ ...(d.data() as Omit<Claim, "id">), id: d.id })).sort((a, b) => a.startAt - b.startAt);
 }
 
+/** Late paid shifts waiting for Sam or Jamie, any month (admin page). */
+export async function claimsWaitingApproval(): Promise<Claim[]> {
+  const snap = await db().collection(COL.claims).where("approval", "==", "waiting").get();
+  return snap.docs.map((d) => ({ ...(d.data() as Omit<Claim, "id">), id: d.id })).filter((c) => c.status === "confirmed" || c.status === "completed").sort((a, b) => a.startAt - b.startAt);
+}
+
+/**
+ * How far back a shift can be posted (London date): the day the last summary sent to payroll was made
+ * (Sam, 1 Dec 2026). Equality-only query, so no index is needed.
+ */
+export async function pastShiftCutoff(now = Date.now()): Promise<string> {
+  const snap = await db().collection(COL.payRuns).where("status", "==", "sent").get();
+  const made = snap.docs.map((d) => (d.data() as PayRun).createdAt).filter((n) => typeof n === "number");
+  return pastCutoff(made.length ? londonParts(Math.max(...made)).date : null, londonParts(now).date);
+}
+
 export async function claimsByIds(ids: string[]): Promise<Claim[]> {
   if (!ids.length) return [];
   const refs = ids.map((id) => db().collection(COL.claims).doc(id));
@@ -106,15 +125,22 @@ export async function claimsByIds(ids: string[]): Promise<Claim[]> {
 
 // ---------- slots ----------
 
-export async function createSlot(input: SlotInput, actor: Actor, now = Date.now()): Promise<Slot> {
-  const errors = validateSlotInput(input, now);
+/**
+ * Post a slot. A start time that has passed is allowed back to `cutoff` (the day the last summary sent to payroll
+ * was made): it becomes an "Already worked" slot (Sam, 1 Dec 2026). Without a cutoff, past times are refused as before.
+ */
+export async function createSlot(input: SlotInput, actor: Actor, now = Date.now(), cutoff: string | null = null): Promise<Slot> {
+  const instants = slotInstants(input.date, input.startTime, input.endTime);
+  const past = cutoff !== null && instants.startAt <= now;
+  const errors = validateSlotInput(input, now, { allowPast: past });
+  if (!errors.length && past) errors.push(...validatePastSlot(input, cutoff));
   if (errors.length) throw new UserError(errors.join(" "));
   const ref = db().collection(COL.slots).doc();
   const slot: Slot = {
     ...input,
     leaveEarlyAt: input.leaveEarlyAt || null,
     id: ref.id,
-    ...slotInstants(input.date, input.startTime, input.endTime),
+    ...instants,
     status: "open",
     claimedCount: 0,
     postedBy: actor.userId,
@@ -125,6 +151,7 @@ export async function createSlot(input: SlotInput, actor: Actor, now = Date.now(
     messageTs: null,
     repostedAt: null,
     unclaimedAlertAt: null,
+    ...(past ? { pastShift: true } : {}),
   };
   await db().runTransaction(async (tx) => {
     const { id: _id, ...data } = slot;
@@ -148,18 +175,26 @@ function canManage(slot: Slot, actor: Actor) {
 }
 
 /** Edit a slot. Returns the claims affected so callers can update calendars and DM people. */
-export async function editSlot(id: string, input: SlotInput, actor: Actor, now = Date.now()): Promise<{ slot: Slot; claims: Claim[] }> {
-  const errors = validateSlotInput(input, now);
-  if (errors.length) throw new UserError(errors.join(" "));
+export async function editSlot(id: string, input: SlotInput, actor: Actor, now = Date.now(), cutoff: string | null = null): Promise<{ slot: Slot; claims: Claim[] }> {
   return db().runTransaction(async (tx) => {
     const ref = db().collection(COL.slots).doc(id);
     const snap = await tx.get(ref);
     if (!snap.exists) throw new UserError("That slot no longer exists.");
     const before = { ...(snap.data() as Omit<Slot, "id">), id };
+    // An "Already worked" slot stays in the past: its time must have passed and be on or after the payroll cut-off.
+    const errors = validateSlotInput(input, now, { allowPast: !!before.pastShift });
+    if (!errors.length && before.pastShift) {
+      if (slotInstants(input.date, input.startTime, input.endTime).startAt > now) errors.push("This was posted as already worked, so its time has to be in the past.");
+      else if (cutoff) errors.push(...validatePastSlot(input, cutoff));
+    }
+    if (errors.length) throw new UserError(errors.join(" "));
     if (!canManage(before, actor)) throw new UserError("Only the person who posted it, Sam or Jamie can edit this slot.");
     if (before.status === "cancelled" || before.status === "completed") throw new UserError("This slot is closed.");
-    const claimSnaps = await tx.get(db().collection(COL.claims).where("slotId", "==", id).where("status", "==", "confirmed"));
-    if (input.spaces < claimSnaps.size) throw new UserError(`${claimSnaps.size} people have already claimed it, so spaces can't go below that.`);
+    // Past slots: people on it are "completed" once the time has passed; normal slots only have confirmed ones here.
+    const claimSnaps = await tx.get(db().collection(COL.claims).where("slotId", "==", id).where("status", "in", before.pastShift ? ["confirmed", "completed"] : ["confirmed"]));
+    if (claimSnaps.docs.some((d) => isDecided(d.data() as Claim)))
+      throw new UserError("Someone on this shift has already been approved or left out, so it can't be edited here. Sam or Jamie can change it on the admin page.");
+    if (input.spaces < claimSnaps.size) throw new UserError(`${claimSnaps.size} people are already on it, so people needed can't go below that.`);
 
     const instants = slotInstants(input.date, input.startTime, input.endTime);
     const after: Slot = {
@@ -183,9 +218,12 @@ export async function editSlot(id: string, input: SlotInput, actor: Actor, now =
     for (const cs of claimSnaps.docs) {
       const c = { ...(cs.data() as Omit<Claim, "id">), id: cs.id };
       const route: Route = c.route === "early_finish" && !offersEarlyFinish(after) ? "paid" : c.route;
+      const amountPence = c.freelancer ? 0 : amountFor(after, route);
       const changes = {
         route,
-        amountPence: c.freelancer ? 0 : amountFor(after, route),
+        amountPence,
+        // A late shift whose fee changes may now need approval, or no longer need it.
+        ...(c.late ? { approval: needsApproval({ ...c, amountPence }) ? ("waiting" as const) : null } : {}),
         date: after.date,
         startAt: after.startAt,
         endAt: after.endAt,
@@ -211,7 +249,9 @@ export async function cancelSlot(id: string, actor: Actor, now = Date.now()): Pr
     if (!canManage(slot, actor)) throw new UserError("Only the person who posted it, Sam or Jamie can cancel this slot.");
     if (slot.status === "cancelled") throw new UserError("Already cancelled.");
     if (slot.status === "completed") throw new UserError("This slot has already happened.");
-    const claimSnaps = await tx.get(db().collection(COL.claims).where("slotId", "==", id).where("status", "==", "confirmed"));
+    const claimSnaps = await tx.get(db().collection(COL.claims).where("slotId", "==", id).where("status", "in", slot.pastShift ? ["confirmed", "completed"] : ["confirmed"]));
+    if (claimSnaps.docs.some((d) => isDecided(d.data() as Claim)))
+      throw new UserError("Someone on this shift has already been approved or left out, so it can't be cancelled here. Sam or Jamie can leave it out of pay on the admin page.");
     tx.update(ref, { status: "cancelled", updatedAt: now });
     const claims: Claim[] = [];
     for (const cs of claimSnaps.docs) {
@@ -400,7 +440,7 @@ export async function assignFreelancer(
     const slot = { ...(snap.data() as Omit<Slot, "id">), id: slotId };
     if (!canManage(slot, actor)) throw new UserError("Only the person who posted it, Sam or Jamie can assign a freelancer.");
     if (slot.status !== "open" && slot.status !== "full") throw new UserError("This slot is closed.");
-    if (slot.startAt <= now) throw new UserError("This slot has already started.");
+    if (slot.startAt <= now && !slot.pastShift) throw new UserError("This slot has already started.");
     const id = freelancerClaimId(slotId, clean);
     const existingRef = db().collection(COL.claims).doc(id);
     const existing = await tx.get(existingRef);
@@ -414,7 +454,11 @@ export async function assignFreelancer(
     }
     if (spacesLeft(slot) <= 0) throw new UserError("Every space is already taken. Someone needs to withdraw first.");
     const base = newClaim(slot, { userId: `freelancer:${id}`, email: mail, name: clean, admin: false }, "paid", now);
-    const claim: Claim = { ...base, id, amountPence: 0, freelancer: true, invitedBy: mail ? actor.email : null };
+    const claim: Claim = {
+      ...base, id, amountPence: 0, freelancer: true, invitedBy: mail ? actor.email : null,
+      // Past slot: already happened, so it's done (no approval: freelancers are £0 here).
+      ...(slot.pastShift ? { late: true, approval: null, status: slot.endAt <= now ? ("completed" as const) : ("confirmed" as const) } : {}),
+    };
     const { id: _id, ...data } = claim;
     void _id;
     const count = slot.claimedCount + 1;
@@ -481,6 +525,7 @@ export async function completeSlotIfDone(slotId: string, now: number) {
     const snap = await tx.get(ref);
     if (!snap.exists) return;
     const s = snap.data() as Slot;
+    if (s.pastShift) return; // "Already worked" posts stay open for presses (Sam, 1 Dec 2026)
     if ((s.status === "open" || s.status === "full") && s.endAt <= now) tx.update(ref, { status: "completed", updatedAt: now });
   });
 }
@@ -492,9 +537,13 @@ export async function setClaimFlag(claimId: string, flagged: boolean, reason: st
     const ref = db().collection(COL.claims).doc(claimId);
     const snap = await tx.get(ref);
     if (!snap.exists) throw new UserError("Not found.");
-    if ((snap.data() as Claim).paidRunId) throw new UserError("Already paid, so it can't be changed here.");
-    tx.update(ref, { flagged, flagReason: flagged ? reason || "Flagged" : null });
-    audit(tx, actor, flagged ? "claim.flag" : "claim.unflag", { claimId, reason });
+    const c = snap.data() as Claim;
+    if (c.paidRunId) throw new UserError("Already paid, so it can't be changed here.");
+    // On a late shift still waiting, use Approve / Leave out; putting a left-out late shift back in pay approves it.
+    if (c.approval === "waiting") throw new UserError("This shift is waiting for approval: use Approve or Leave out.");
+    const approval = !flagged && c.approval === "left_out" ? { approval: "approved" as const, decidedBy: actor.name, decidedAt: Date.now() } : {};
+    tx.update(ref, { flagged, flagReason: flagged ? reason || "Flagged" : null, ...approval });
+    audit(tx, actor, flagged ? "claim.flag" : "claim.unflag", { claimId, reason, ...(approval.approval ? { approval: "approved" } : {}) });
   });
 }
 
@@ -524,7 +573,14 @@ export async function switchClaimRoute(claimId: string, to: Route, actor: Actor)
     const refusal = canSwitchRoute(claim, slot, to);
     if (refusal) throw new UserError(SWITCH_TEXT[refusal]);
     const runs = await tx.get(db().collection(COL.payRuns).where("claimIds", "array-contains", claimId));
-    const fields = { route: to, amountPence: amountFor(slot, to) };
+    const amountPence = amountFor(slot, to);
+    // A late shift an admin switches to Paid is approved by that switch; switched to Time instead it needs no approval.
+    const approvalFields = claim.late && !isDecided(claim)
+      ? (to === "paid"
+        ? (actor.email === claim.email ? { approval: "waiting" as Approval } : { approval: "approved" as Approval, decidedBy: actor.name, decidedAt: Date.now() })
+        : { approval: null })
+      : {};
+    const fields = { route: to, amountPence, ...approvalFields };
     tx.update(ref, fields);
     const fromRuns: string[] = [];
     for (const r of runs.docs) {
@@ -538,6 +594,110 @@ export async function switchClaimRoute(claimId: string, to: Route, actor: Actor)
       ...(fromRuns.length ? { removedFromPayRuns: fromRuns } : {}),
     });
     return { slot, claim: { ...claim, ...fields } };
+  });
+}
+
+// ---------- overtime already worked (Sam, 1 Dec 2026) ----------
+
+export const WORKED_TEXT: Record<WorkedRefusal | "missing", string> = {
+  missing: "That slot no longer exists.",
+  not_past: "This slot hasn't happened yet. Press Claim instead.",
+  closed: "That slot has been cancelled.",
+  before_cutoff: "That shift is in a pay period already sent to payroll. Please sort it out with Sam.",
+  already_claimed: "You've already recorded this one.",
+  full: "Everyone needed is already on it. Ask whoever posted it, Sam or Jamie to raise People needed if you were missed.",
+  clash: CLASH_WARNING,
+};
+
+export type WorkedResult =
+  | { ok: true; slot: Slot; claim: Claim }
+  | { ok: false; reason: WorkedRefusal | "missing"; slot: Slot | null; clashWith?: string };
+
+/**
+ * "I worked this" on an "Already worked" slot: each person records their own (nobody puts anyone else on it).
+ * A paid shift on the Paid route waits for approval; £0 ones count straight away.
+ */
+export async function recordWorked(
+  slotId: string, actor: Actor, route: Route, cutoff: string, now = Date.now(), clashConfirmed = false,
+): Promise<WorkedResult> {
+  return db().runTransaction(async (tx) => {
+    const ref = db().collection(COL.slots).doc(slotId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) return { ok: false, reason: "missing", slot: null };
+    const slot = { ...(snap.data() as Omit<Slot, "id">), id: slotId };
+    const mineSnap = await tx.get(db().collection(COL.claims).where("userId", "==", actor.userId).where("status", "in", ["confirmed", "completed"]));
+    const mine = mineSnap.docs.map((d) => d.data() as Claim);
+    const effectiveRoute: Route = route === "early_finish" && offersEarlyFinish(slot) ? "early_finish" : "paid";
+    const check = canRecordWorked(slot, mine, effectiveRoute, cutoff, clashConfirmed);
+    if (!check.ok) return { ok: false, reason: check.reason, slot, clashWith: check.clashWith };
+
+    const base = newClaim(slot, actor, effectiveRoute, now);
+    const claim: Claim = {
+      ...base,
+      status: slot.endAt <= now ? "completed" : "confirmed",
+      late: true,
+      approval: needsApproval({ late: true, amountPence: base.amountPence }) ? "waiting" : null,
+      decidedBy: null,
+      decidedAt: null,
+      approvalMsg: null,
+    };
+    const count = slot.claimedCount + 1;
+    const status = statusAfterCount(slot, count);
+    const { id: _id, ...data } = claim;
+    void _id;
+    tx.set(db().collection(COL.claims).doc(claim.id), data);
+    tx.update(ref, { claimedCount: FieldValue.increment(1), status, updatedAt: now });
+    audit(tx, actor, "claim.worked", {
+      slotId, claimId: claim.id, route: effectiveRoute, amountPence: claim.amountPence, approval: claim.approval, ...(clashConfirmed ? { clashConfirmed: true } : {}),
+    });
+    return { ok: true, slot: { ...slot, claimedCount: count, status, updatedAt: now }, claim };
+  });
+}
+
+/** Undo my own "I worked this", until it has been approved or left out. */
+export async function undoWorked(slotId: string, actor: Actor, now = Date.now()): Promise<{ slot: Slot; claim: Claim }> {
+  return db().runTransaction(async (tx) => {
+    const slotRef = db().collection(COL.slots).doc(slotId);
+    const claimRef = db().collection(COL.claims).doc(`${slotId}_${actor.userId}`);
+    const [slotSnap, claimSnap] = await Promise.all([tx.get(slotRef), tx.get(claimRef)]);
+    const claim = claimSnap.exists ? { ...(claimSnap.data() as Omit<Claim, "id">), id: claimSnap.id } : null;
+    if (!slotSnap.exists || !claim || !claim.late || (claim.status !== "confirmed" && claim.status !== "completed"))
+      throw new UserError("You haven't recorded this one.");
+    if (isDecided(claim)) throw new UserError("Sam has already dealt with this one, so it can't be undone here. Message Sam if it's wrong.");
+    if (claim.paidRunId) throw new UserError("This has already gone to payroll. Message Sam if it's wrong.");
+    const slot = { ...(slotSnap.data() as Omit<Slot, "id">), id: slotId };
+    const count = Math.max(0, slot.claimedCount - 1);
+    const status = statusAfterCount(slot, count);
+    tx.update(claimRef, { status: "withdrawn", withdrawnAt: now });
+    tx.update(slotRef, { claimedCount: FieldValue.increment(-1), status, updatedAt: now });
+    audit(tx, actor, "claim.unworked", { slotId, claimId: claim.id });
+    return { slot: { ...slot, claimedCount: count, status, updatedAt: now }, claim: { ...claim, status: "withdrawn", withdrawnAt: now } };
+  });
+}
+
+/**
+ * Approve or leave out a late paid shift. Sam or Jamie, never their own (Sam's go to Jamie).
+ * Leave out has the same effect as "Leave out of pay".
+ */
+export async function decideApproval(claimId: string, decision: "approved" | "left_out", actor: Actor, now = Date.now()): Promise<Claim> {
+  if (!actor.admin) throw new UserError("Only Sam or Jamie can approve overtime.");
+  return db().runTransaction(async (tx) => {
+    const ref = db().collection(COL.claims).doc(claimId);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new UserError("Not found.");
+    const claim = { ...(snap.data() as Omit<Claim, "id">), id: claimId };
+    if (claim.status !== "confirmed" && claim.status !== "completed") throw new UserError(`${claim.name} has since undone this, or the slot was cancelled. Nothing to do.`);
+    if (claim.approval !== "waiting") throw new UserError(claim.approval === "approved" ? "Already approved." : claim.approval === "left_out" ? "Already left out of pay." : "This one doesn't need approval.");
+    if (claim.email && claim.email.toLowerCase() === actor.email.toLowerCase()) throw new UserError("You can't approve your own overtime. It's gone to the other admin.");
+    const fields = {
+      approval: decision as Approval,
+      decidedBy: actor.name,
+      decidedAt: now,
+      ...(decision === "left_out" ? { flagged: true, flagReason: `Left out by ${actor.name} (recorded after the event)` } : {}),
+    };
+    tx.update(ref, fields);
+    audit(tx, actor, decision === "approved" ? "claim.approve" : "claim.leave_out", { claimId, slotId: claim.slotId, amountPence: claim.amountPence });
+    return { ...claim, ...fields };
   });
 }
 

@@ -6,7 +6,7 @@
 import { payRunLinks, permalink, refreshSlot, refreshSlotMessage, repostSlot, syncTeamCalendar } from "./actions";
 import { teamCalendarId } from "./calendar";
 import { report } from "./report";
-import { claimsToComplete, dueNudges, payRunDue, payableClaims, roundupDue, slotsInWeek } from "./rules";
+import { claimsToComplete, dueNudges, payRunDue, payableClaims, roundupDue, slotsInWeek, waitingClaims } from "./rules";
 import { dm, dmEmail, overtimeChannel, slack } from "./slack";
 import { APPROVER_EMAIL, OPS_ALERT_EMAIL } from "./staff";
 import {
@@ -52,7 +52,8 @@ export async function runTick(deadline: number, now = Date.now()): Promise<TickR
       out.completed++;
     }, { claimId: c.id });
   }
-  for (const s of slots.filter((s) => s.endAt <= now)) {
+  // "Already worked" slots stay open for "I worked this" presses, so they're never closed here (Sam, 1 Dec 2026).
+  for (const s of slots.filter((s) => s.endAt <= now && !s.pastShift)) {
     if (timeUp()) break;
     await attempt("complete_slot", async () => {
       await completeSlotIfDone(s.id, now);
@@ -94,10 +95,12 @@ export async function runTick(deadline: number, now = Date.now()): Promise<TickR
   if (runId && !timeUp()) {
     await attempt("payrun", async () => {
       if (await getPayRun(runId)) return;
-      const payable = payableClaims(await unpaidCompletedClaims());
+      const unpaid = await unpaidCompletedClaims();
+      const payable = payableClaims(unpaid);
       const run = await createPayRun(runId, payable, now);
       if (!run) return;
-      const msg = payRunBlocks(run, payable, payRunLinks(APPROVER_EMAIL, run.id), "sam");
+      // Late paid shifts still waiting are listed under "Still to approve", not counted; payroll never waits for them.
+      const msg = payRunBlocks(run, payable, payRunLinks(APPROVER_EMAIL, run.id), "sam", waitingClaims(unpaid));
       await dmEmail(APPROVER_EMAIL, msg.text, msg.blocks);
       out.payRun = runId;
     }, { runId });
