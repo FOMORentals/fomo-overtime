@@ -13,7 +13,7 @@ import {
 } from "./rules";
 import { londonParts, slotInstants } from "./time";
 import { slotLabel } from "./labels";
-import type { Approval, Claim, PayRun, Route, Slot, SlotInput } from "./types";
+import type { Approval, Bonus, Claim, PayRun, Route, Slot, SlotInput } from "./types";
 
 export interface Actor {
   userId: string; // Slack user id, or "web:<email>" for the admin page, or "system"
@@ -742,8 +742,67 @@ export async function approvePayRun(id: string, actor: Actor, now = Date.now()):
   });
 }
 
+// ---------- payroll email (Jamie, 14 Dec 2026) ----------
+
+async function editRun(id: string, fn: (run: PayRun, tx: Transaction) => Partial<PayRun>): Promise<PayRun> {
+  return db().runTransaction(async (tx) => {
+    const ref = db().collection(COL.payRuns).doc(id);
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw new UserError("Pay run not found.");
+    const run = { ...(snap.data() as Omit<PayRun, "id">), id } as PayRun;
+    const fields = fn(run, tx);
+    tx.update(ref, fields);
+    return { ...run, ...fields };
+  });
+}
+
+/** Sam or Jamie adds a bonus to this month's payroll, until it's sent. */
+export async function addBonus(id: string, input: Pick<Bonus, "name" | "email" | "amountPence" | "reason">, actor: Actor, now = Date.now()): Promise<PayRun> {
+  if (!(input.amountPence > 0)) throw new UserError("Please enter an amount, e.g. 250.");
+  return editRun(id, (run, tx) => {
+    if (run.status === "sent") throw new UserError("This month has already gone to payroll.");
+    const bonus: Bonus = { id: randomUUID().slice(0, 8), ...input, email: input.email.toLowerCase(), addedBy: actor.name, addedAt: now };
+    audit(tx, actor, "payrun.bonus_add", { payRunId: id, bonus });
+    return { bonuses: [...(run.bonuses ?? []), bonus] };
+  });
+}
+
+export async function removeBonus(id: string, bonusId: string, actor: Actor): Promise<PayRun> {
+  return editRun(id, (run, tx) => {
+    if (run.status === "sent") throw new UserError("This month has already gone to payroll.");
+    const bonus = (run.bonuses ?? []).find((b) => b.id === bonusId);
+    if (!bonus) throw new UserError("That bonus has already been removed.");
+    audit(tx, actor, "payrun.bonus_remove", { payRunId: id, bonus });
+    return { bonuses: (run.bonuses ?? []).filter((b) => b.id !== bonusId) };
+  });
+}
+
+/** A press of "Approve and email" takes this before sending, so a second press (or a retry) can't send twice. */
+export async function startPayrollEmail(id: string, actor: Actor, now = Date.now()): Promise<PayRun> {
+  return editRun(id, (run, tx) => {
+    if (run.status === "sent" || run.emailedAt) throw new UserError("This month has already gone to payroll.");
+    if (run.status !== "awaiting_jamie") throw new UserError("Sam hasn't approved the overtime yet.");
+    if (run.emailingAt && now - run.emailingAt < 10 * 60_000) throw new UserError("It's already being sent. Give it a minute.");
+    audit(tx, actor, "payrun.email_start", { payRunId: id });
+    return { emailingAt: now };
+  });
+}
+
+/** Sending failed: let Jamie press again. */
+export async function releasePayrollEmail(id: string, actor: Actor, error: string): Promise<PayRun> {
+  return editRun(id, (run, tx) => {
+    audit(tx, actor, "payrun.email_failed", { payRunId: id, error });
+    return { emailingAt: null, payrollError: error };
+  });
+}
+
 /** Jamie has sent the figures to payroll: mark every claim in the run as paid. */
-export async function markPayRunSent(id: string, actor: Actor, now = Date.now()): Promise<PayRun> {
+export async function markPayRunSent(
+  id: string,
+  actor: Actor,
+  now = Date.now(),
+  email: { messageId: string; totalPence: number } | null = null,
+): Promise<PayRun> {
   return db().runTransaction(async (tx) => {
     const ref = db().collection(COL.payRuns).doc(id);
     const snap = await tx.get(ref);
@@ -752,9 +811,15 @@ export async function markPayRunSent(id: string, actor: Actor, now = Date.now())
     if (run.status === "sent") throw new UserError("Already marked as sent.");
     if (run.status !== "awaiting_jamie") throw new UserError("Sam hasn't approved this summary yet.");
     for (const claimId of run.claimIds) tx.update(db().collection(COL.claims).doc(claimId), { paidRunId: id });
-    tx.update(ref, { status: "sent", sentBy: actor.name, sentAt: now });
-    audit(tx, actor, "payrun.sent", { payRunId: id, claimIds: run.claimIds });
-    return { ...run, status: "sent", sentBy: actor.name, sentAt: now };
+    const fields: Partial<PayRun> = {
+      status: "sent",
+      sentBy: actor.name,
+      sentAt: now,
+      ...(email ? { emailedAt: now, emailMessageId: email.messageId, emailTotalPence: email.totalPence, emailingAt: null, payrollError: null } : {}),
+    };
+    tx.update(ref, fields);
+    audit(tx, actor, "payrun.sent", { payRunId: id, claimIds: run.claimIds, ...(email ? { emailed: true, emailMessageId: email.messageId } : {}) });
+    return { ...run, ...fields };
   });
 }
 

@@ -7,7 +7,7 @@ Approved by Jamie, 24 Nov 2026. #app-requests uses this card to tell which app a
 for something under "Must never" goes against Jamie's decision, so it goes to Jamie as a proposal. Change it
 only with Jamie's OK, in the same pull request as the change.
 
-- **What it's for:** Overtime slots in #rentals_overtime: post, claim, give away; the admin page and CSV.
+- **What it's for:** Overtime slots in #rentals_overtime: post, claim, give away; the admin page and CSV; the monthly payroll email to the accountant (Jamie, 14 Dec 2026).
 - **Who uses it:** The whole team; admins Sam and Jamie.
 - **Must never:** Change what anyone is paid; let someone claim a slot for someone else.
 - **Belongs elsewhere:** Rotas and holidays (not an app yet).
@@ -58,6 +58,13 @@ only with Jamie's OK, in the same pull request as the change.
 
 **Month end.** At 9am on the Monday before pay day (final Friday), Sam is DM'd a per-person summary of all finished, unpaid overtime up to then. He approves it, it goes to Jamie with a CSV link for Mark Pearson's team, and when Jamie presses "Sent to payroll" everything in it is marked paid. Note: overtime worked between the summary and month end lands in the next month's summary (same as today's "no 💲 yet" approach).
 
+**Monthly payroll email (14 Dec 2026, Jamie).** The old "FOMO Studios Payroll Tracker" was lost with the fomostudios Drive, so payroll now runs from here. Salaries live in Jamie's private Google Sheet "FOMO Payroll" (his My Drive > 02 Finance, Accounts & Lending > 09 Payroll; not shared with anyone). Tab *Team*: one row per person per salary (annual or fixed monthly, Starts, Leaves, Slack email to match overtime); a pay rise is a new row. Tab *History*: one row per person per month, back to June 2021 (copied from the old tracker).
+- On the Monday summary Sam (or Jamie) can press *Add a bonus*: person, amount, what for. Bonuses show on both messages with Remove until the month is sent. Sam never sees salaries.
+- When Sam approves, Jamie's DM shows the whole email: each person's salary + overtime + bonus = total, the grand total, and warnings (e.g. overtime for someone not on the Team tab, which is left out of the email). Buttons: *Approve and email Lambert Chapman* (asks to confirm), *Add a bonus*, *Refresh* (after editing the sheet), *I sent it myself* (the old manual route).
+- Approve sends the email straight away (Jamie chose auto-send over a Gmail draft, 14 Dec 2026) from jamie@fomorentals.co.uk to Payroll@lambert-chapman.co.uk, subject "FOMO Studios <Month> Payroll", a table of monthly gross amounts, ending "Kind regards, Jamie" (no designed signature: an automatic send can't add it). It shows in his Sent folder. The overtime is then marked paid and the month added to History. A double press can't send twice; if sending fails nothing is marked paid and the reason shows on the message.
+- If Sam hasn't approved by 9am on the Tuesday before pay day, he gets one reminder and Jamie is told.
+- How: the same service account, acting as Jamie through domain-wide delegation, with two extra scopes (`https://www.googleapis.com/auth/spreadsheets`, `https://www.googleapis.com/auth/gmail.send`). Sheet id and recipient are in `lib/payroll.ts`. Audit: `payrun.bonus_add`, `payrun.bonus_remove`, `payrun.email_start`, `payrun.email_failed`, `payrun.sent` (with the Gmail message id).
+
 **Audit.** Every create, claim, withdraw, edit, cancel, completion, flag and pay-run step is written to `ot_audit` with who and when.
 
-**Not in v1.** Payroll integration (export only). Rentman-suggested slots. Rentman job numbers (removed from the form on 6 Nov at Sam's request).
+**Not in v1.** Payroll software integration (the accountant gets an email, 14 Dec 2026). Rentman-suggested slots. Rentman job numbers (removed from the form on 6 Nov at Sam's request).

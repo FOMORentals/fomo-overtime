@@ -6,14 +6,14 @@
 import { payRunLinks, permalink, refreshSlot, refreshSlotMessage, repostSlot, syncTeamCalendar } from "./actions";
 import { teamCalendarId } from "./calendar";
 import { report } from "./report";
-import { claimsToComplete, dueNudges, payRunDue, payableClaims, roundupDue, slotsInWeek, waitingClaims } from "./rules";
+import { claimsToComplete, dueNudges, payRunDue, payableClaims, payrollNudgeDue, roundupDue, slotsInWeek, waitingClaims } from "./rules";
 import { dm, dmEmail, overtimeChannel, slack } from "./slack";
-import { APPROVER_EMAIL, OPS_ALERT_EMAIL } from "./staff";
+import { APPROVER_EMAIL, OPS_ALERT_EMAIL, PAYROLL_SENDER_EMAIL } from "./staff";
 import {
   completeClaim, completeSlotIfDone, confirmedClaims, recentSlots, createPayRun, getMeta, getPayRun, liveSlots, setMeta, unpaidCompletedClaims,
   updateClaimFields, updateSlotFields,
 } from "./store";
-import { summaryDay } from "./time";
+import { monthLabel, summaryDay } from "./time";
 import { POST_LAYOUT, payRunBlocks, roundupMessage, slotLine } from "./views";
 
 export interface TickResult {
@@ -104,6 +104,22 @@ export async function runTick(deadline: number, now = Date.now()): Promise<TickR
       await dmEmail(APPROVER_EMAIL, msg.text, msg.blocks);
       out.payRun = runId;
     }, { runId });
+  }
+
+  // 3b. Tuesday before pay day: if Sam hasn't approved yet, remind him once and tell Jamie (14 Dec 2026).
+  const nudgeRun = payrollNudgeDue(now, summaryDay);
+  if (nudgeRun && !timeUp()) {
+    await attempt("payroll_nudge", async () => {
+      const key = `payroll_nudge_${nudgeRun}`;
+      if (await getMeta(key)) return;
+      const run = await getPayRun(nudgeRun);
+      if (run?.status === "awaiting_sam") {
+        await dmEmail(APPROVER_EMAIL, `:alarm_clock: Payroll goes to the accountant today. Please approve the ${monthLabel(nudgeRun)} overtime (the message from yesterday), adding any bonuses first.`);
+        await dmEmail(PAYROLL_SENDER_EMAIL, `:hourglass_flowing_sand: Sam hasn't approved the ${monthLabel(nudgeRun)} overtime yet. I've reminded him; the payroll email comes to you as soon as he does.`);
+      }
+      await setMeta(key, { at: now, status: run?.status ?? null });
+      out.nudges++;
+    }, { runId: nudgeRun });
   }
 
   // 4. Monday round-up in the channel, once a week from 8am.
