@@ -1,22 +1,22 @@
 /** Slack interaction handling: buttons, forms and the /overtime command. */
 import { after } from "next/server";
 import {
-  afterCancel, afterClaim, afterDecision, afterEdit, afterSwap, afterUnworked, afterWithdraw, afterWorked, approverName, cancelFreelancerInvite, payRunLinks,
-  postSlotToChannel, publishHome, refreshSlot, sendFreelancerInvite, syncApprovalRequest, syncTeamCalendar,
+  afterCancel, afterClaim, afterDecision, afterEdit, afterSwap, afterUnworked, afterWithdraw, afterWorked, approverName, cancelFreelancerInvite, payRunMessage,
+  postSlotToChannel, publishHome, refreshSlot, sendFreelancerInvite, sendPayroll, syncApprovalRequest, syncTeamCalendar,
 } from "./actions";
 import { report } from "./report";
-import { counts, isLateWithdrawal, money, offersEarlyFinish, parseFee, waitingClaims, type ClaimRefusal } from "./rules";
+import { counts, isLateWithdrawal, money, offersEarlyFinish, parseFee, type ClaimRefusal } from "./rules";
 import { actorFor, dm, dmEmail, slack } from "./slack";
-import { APPROVER_EMAIL, PAYROLL_SENDER_EMAIL } from "./staff";
+import { APPROVER_EMAIL, PAYROLL_SENDER_EMAIL, staffByEmail } from "./staff";
 import {
-  acceptOffer, approvePayRun, assignFreelancer, cancelSlot, claimSlot, claimsForSlot, removeFreelancer, claimsByIds, claimsForUser, createSlot, declineOffer, editSlot, getClaim, getSlot,
-  CLASH_WARNING, ClashError, decideApproval, markPayRunSent, offerClaim, pastShiftCutoff, recordWorked, undoWorked, unpaidCompletedClaims, UserError, withdrawClaim,
+  acceptOffer, addBonus, approvePayRun, getPayRun, removeBonus, assignFreelancer, cancelSlot, claimSlot, claimsForSlot, removeFreelancer, claimsForUser, createSlot, declineOffer, editSlot, getClaim, getSlot,
+  CLASH_WARNING, ClashError, decideApproval, markPayRunSent, offerClaim, pastShiftCutoff, recordWorked, undoWorked, UserError, withdrawClaim,
   WORKED_TEXT, type Actor,
 } from "./store";
 import { londonParts, monthLabel, prettyDate, slotInstants } from "./time";
 import type { Route, Slot, SlotInput } from "./types";
 import {
-  assignModal, giveModal, offerMessage, unassignModal, payRunBlocks, readSlotForm, routeModal, slotLine, slotModal, workedClashModal, workedRouteModal,
+  assignModal, bonusModal, giveModal, offerMessage, unassignModal, readSlotForm, type PayRunAudience, routeModal, slotLine, slotModal, workedClashModal, workedRouteModal,
 } from "./views";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -45,6 +45,14 @@ async function tell(p: Payload, text: string, blocks?: unknown[], replace = fals
     return;
   }
   await dm(p.user.id, text, blocks);
+}
+
+/** Redraw a month-end message after a change. Jamie's view is only ever drawn in Jamie's own DM. */
+async function redrawRun(p: Payload, runId: string, forWho: PayRunAudience, channel = p.channel?.id, ts = p.message?.ts) {
+  const run = await getPayRun(runId);
+  if (!run || !channel || !ts) return;
+  const view: PayRunAudience = run.status === "sent" ? "done" : forWho;
+  await slack("chat.update", { channel, ts, ...(await payRunMessage(run, view)) });
 }
 
 function noticeModal(title: string, text: string) {
@@ -342,7 +350,6 @@ async function handleBlockAction(p: Payload) {
         after(async () => {
           try {
             const run = await approvePayRun(action.value, actor);
-            const claims = await claimsByIds(run.claimIds);
             await slack("chat.update", {
               channel: p.channel.id,
               ts: p.message.ts,
@@ -354,7 +361,7 @@ async function handleBlockAction(p: Payload) {
                 },
               ],
             });
-            const forJamie = payRunBlocks(run, claims, payRunLinks(PAYROLL_SENDER_EMAIL, run.id), "jamie", waitingClaims(await unpaidCompletedClaims()));
+            const forJamie = await payRunMessage(run, "jamie");
             await dmEmail(PAYROLL_SENDER_EMAIL, forJamie.text, forJamie.blocks);
           } catch (e) {
             if (e instanceof UserError) await tell(p, e.message);
@@ -367,17 +374,71 @@ async function handleBlockAction(p: Payload) {
         return;
       }
       case "payrun_sent": {
-        if (actor.email !== PAYROLL_SENDER_EMAIL && !actor.admin) return tell(p, "Only Jamie can mark this as sent.");
+        if (actor.email !== PAYROLL_SENDER_EMAIL) return tell(p, "Only Jamie can mark this as sent.");
         after(async () => {
           try {
             const run = await markPayRunSent(action.value, actor);
-            const claims = await claimsByIds(run.claimIds);
-            await slack("chat.update", { channel: p.channel.id, ts: p.message.ts, ...payRunBlocks(run, claims, payRunLinks(actor.email, run.id), "done") });
+            await slack("chat.update", { channel: p.channel.id, ts: p.message.ts, ...(await payRunMessage(run, "done")) });
             await dmEmail(APPROVER_EMAIL, `:white_check_mark: ${actor.name} has sent ${monthLabel(run.id)} overtime (${money(run.totalPence)}) to payroll. All marked paid.`);
           } catch (e) {
             if (e instanceof UserError) await tell(p, e.message);
             else {
               report(e, "payrun.sent", { run: action.value });
+              await tell(p, "Something went wrong. Please try again.");
+            }
+          }
+        });
+        return;
+      }
+      // Monthly payroll email to Lambert Chapman (Jamie, 14 Dec 2026). Only Jamie can send it.
+      case "payroll_send": {
+        if (actor.email !== PAYROLL_SENDER_EMAIL) return tell(p, "Only Jamie can send payroll.");
+        after(async () => {
+          try {
+            const { run, historyNote } = await sendPayroll(action.value, actor);
+            await slack("chat.update", { channel: p.channel.id, ts: p.message.ts, ...(await payRunMessage(run, "done")) });
+            await tell(p, `:white_check_mark: ${monthLabel(run.id)} payroll has been emailed to the accountant. You'll find it in your Sent folder. ${historyNote}`);
+            await dmEmail(APPROVER_EMAIL, `:white_check_mark: ${actor.name} has sent ${monthLabel(run.id)} payroll, including overtime (${money(run.totalPence)}). All marked paid.`);
+          } catch (e) {
+            if (e instanceof UserError) await tell(p, e.message);
+            else {
+              report(e, "payroll.send", { run: action.value });
+              await tell(p, "The payroll email didn't send, and nothing was marked paid. The reason is on the message; fix it and press the button again, or send it yourself.");
+              await redrawRun(p, action.value, "jamie");
+            }
+          }
+        });
+        return;
+      }
+      case "payroll_refresh": {
+        if (actor.email !== PAYROLL_SENDER_EMAIL) return tell(p, "Only Jamie can do this.");
+        after(async () => {
+          try {
+            await redrawRun(p, action.value, "jamie");
+          } catch (e) {
+            report(e, "payroll.refresh", { run: action.value });
+            await tell(p, "Couldn't refresh. Please try again.");
+          }
+        });
+        return;
+      }
+      case "payrun_bonus": {
+        if (!actor.admin) return tell(p, "Only Sam or Jamie can add a bonus.");
+        const [runId, forWho] = String(action.value).split("|");
+        await slack("views.open", { trigger_id: p.trigger_id, view: bonusModal(runId, { channel: p.channel.id, ts: p.message.ts, forWho: forWho as PayRunAudience }) });
+        return;
+      }
+      case "payrun_bonus_remove": {
+        if (!actor.admin) return tell(p, "Only Sam or Jamie can remove a bonus.");
+        const [runId, bonusId, forWho] = String(action.value).split("|");
+        after(async () => {
+          try {
+            await removeBonus(runId, bonusId, actor);
+            await redrawRun(p, runId, forWho as PayRunAudience);
+          } catch (e) {
+            if (e instanceof UserError) await tell(p, e.message);
+            else {
+              report(e, "payrun.bonus_remove", { run: runId });
               await tell(p, "Something went wrong. Please try again.");
             }
           }
@@ -396,6 +457,30 @@ async function handleViewSubmission(p: Payload): Promise<Record<string, unknown>
   const view = p.view;
   const actor = await actorFor(p.user.id);
   if (!actor) return { response_action: "errors", errors: { title: NOT_STAFF } };
+
+  if (view.callback_id === "bonus_form") {
+    if (!actor.admin) return { response_action: "errors", errors: { who: "Only Sam or Jamie can add a bonus." } };
+    const ref = JSON.parse(view.private_metadata) as { runId: string; channel: string; ts: string; forWho: PayRunAudience };
+    const email: string = view.state.values.who?.v?.selected_option?.value ?? "";
+    const who = staffByEmail(email);
+    const amountPence = parseFee(view.state.values.amount?.v?.value ?? "");
+    if (!who) return { response_action: "errors", errors: { who: "Pick who it's for." } };
+    if (!amountPence) return { response_action: "errors", errors: { amount: "Please enter an amount in pounds, e.g. 250." } };
+    try {
+      await addBonus(ref.runId, { name: who.name, email: who.email, amountPence, reason: (view.state.values.reason?.v?.value ?? "").trim() }, actor);
+    } catch (e) {
+      if (e instanceof UserError) return { response_action: "errors", errors: { amount: e.message } };
+      throw e;
+    }
+    after(async () => {
+      try {
+        await redrawRun(p, ref.runId, ref.forWho, ref.channel, ref.ts);
+      } catch (e) {
+        report(e, "payrun.bonus_redraw", { run: ref.runId });
+      }
+    });
+    return null;
+  }
 
   if (view.callback_id === "slot_form") {
     const f = readSlotForm(view.state.values);

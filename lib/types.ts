@@ -100,4 +100,24 @@ export interface PayRun {
   approvedAt: number | null;
   sentBy: string | null;
   sentAt: number | null;
+  /** Added by Sam or Jamie on the month-end summary (14 Dec 2026). Missing on older runs. */
+  bonuses?: Bonus[];
+  /** Approve and email (14 Dec 2026): set while the email is going, so a double press can't send it twice. */
+  emailingAt?: number | null;
+  /** The payroll email to Lambert Chapman: when it went, Gmail's message id and the grand total (salaries + overtime + bonuses). */
+  emailedAt?: number | null;
+  emailMessageId?: string | null;
+  emailTotalPence?: number | null;
+  /** Payroll email failure to show Jamie, e.g. the Team tab couldn't be read. */
+  payrollError?: string | null;
+}
+
+export interface Bonus {
+  id: string;
+  name: string;
+  email: string;
+  amountPence: number;
+  reason: string;
+  addedBy: string;
+  addedAt: number;
 }

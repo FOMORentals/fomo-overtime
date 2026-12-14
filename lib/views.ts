@@ -1,6 +1,8 @@
 /** Slack Block Kit layouts. Pure functions (tested in views.test.ts). */
 import { counts, money, offersEarlyFinish, pairedSlotWarnings, spacesLeft, timeInsteadLabel, totalsByPerson } from "./rules";
 import { addMinutesToTime, londonParts, monthLabel, parseTime, prettyDate } from "./time";
+import { gbp, PAYROLL_TO, payrollPreviewText, type Payroll } from "./payroll";
+import { STAFF } from "./staff";
 import { SLOT_KINDS, SLOT_MINUTES, type Claim, type PayRun, type Slot } from "./types";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -520,24 +522,51 @@ export function homeView(opts: {
   return { type: "home", blocks: blocks.slice(0, 100) };
 }
 
-/** links: signed admin-page and CSV links for the person receiving the message (lib/admin-link.ts). */
+export type PayRunAudience = "sam" | "jamie" | "done";
+
+/**
+ * The month-end message. links: signed admin-page and CSV links for the person receiving it (lib/admin-link.ts).
+ * Sam's version never shows salaries. Jamie's shows the whole payroll email (salaries + overtime + bonuses) when
+ * the Team tab could be read (14 Dec 2026), with Approve and email.
+ */
 export function payRunBlocks(
   run: PayRun,
   claims: Claim[],
   links: { admin: string; csv: string },
-  forWho: "sam" | "jamie" | "done",
+  forWho: PayRunAudience,
   /** Late paid shifts still waiting for approval: listed, not in the totals (Sam, 1 Dec 2026). */
   waiting: Claim[] = [],
+  payroll: { payroll: Payroll | null; error: string | null; sheetUrl: string } | null = null,
 ): { text: string; blocks: Block[] } {
   const totals = totalsByPerson(claims);
   const warnings = pairedSlotWarnings(claims);
+  const bonuses = run.bonuses ?? [];
   const late = (c: Claim) => (c.late ? " · _recorded after the event_" : "");
   const lines = totals.map((t) => `*${t.name}: ${money(t.totalPence)}*\n${t.claims.map((c) => `   ${prettyDate(c.date)} · ${esc(c.slotLabel)} · ${money(c.amountPence)}${late(c)}`).join("\n")}`);
-  const title = `Overtime for ${monthLabel(run.id)} payroll: ${money(run.totalPence)} total`;
-  const blocks: Block[] = [
-    { type: "header", text: { type: "plain_text", text: title.slice(0, 150) } },
-    { type: "section", text: { type: "mrkdwn", text: (lines.join("\n\n") || "_No paid overtime to pay this month._").slice(0, 2900) } },
-  ];
+  const showPayroll = forWho !== "sam" && payroll?.payroll;
+  const title = showPayroll
+    ? `Payroll for ${monthLabel(run.id)}: ${gbp(payroll!.payroll!.totalPence)} total`
+    : `Overtime for ${monthLabel(run.id)} payroll: ${money(run.totalPence)} total`;
+  const blocks: Block[] = [{ type: "header", text: { type: "plain_text", text: title.slice(0, 150) } }];
+  if (showPayroll) {
+    const p = payroll!.payroll!;
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: payrollPreviewText(p).slice(0, 2900) } });
+    if (p.warnings.length) blocks.push({ type: "section", text: { type: "mrkdwn", text: `:warning: ${p.warnings.map(esc).join("\n:warning: ")}`.slice(0, 2900) } });
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Salaries from the Team tab of <${payroll!.sheetUrl}|FOMO Payroll>. Overtime approved by ${run.approvedBy ?? "Sam"} (${money(run.totalPence)}), detail below.` }] });
+    blocks.push({ type: "divider" });
+  } else if (forWho === "jamie" && payroll?.error) {
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: `:warning: Couldn't read salaries from <${payroll.sheetUrl}|FOMO Payroll>: ${esc(payroll.error)}\nHere's the overtime only. Fix the sheet and press *Refresh*, or send it yourself.` } });
+  }
+  blocks.push({ type: "section", text: { type: "mrkdwn", text: (lines.join("\n\n") || "_No paid overtime to pay this month._").slice(0, 2900) } });
+  if (bonuses.length) {
+    const removable = forWho !== "done" && run.status !== "sent";
+    blocks.push({ type: "section", text: { type: "mrkdwn", text: "*Bonuses*" } });
+    for (const b of bonuses.slice(0, 20)) {
+      const block: Block = { type: "section", text: { type: "mrkdwn", text: `${esc(b.name)}: ${gbp(b.amountPence)}${b.reason ? ` · ${esc(b.reason)}` : ""} _(added by ${esc(b.addedBy)})_` } };
+      if (removable) block.accessory = { type: "button", text: { type: "plain_text", text: "Remove" }, action_id: "payrun_bonus_remove", value: `${run.id}|${b.id}|${forWho}` };
+      blocks.push(block);
+    }
+  }
   if (warnings.length) {
     blocks.push({
       type: "section",
@@ -561,14 +590,75 @@ export function payRunBlocks(
     });
   }
   const csvUrl = links.csv;
+  const bonusButton = { type: "button", text: { type: "plain_text", text: "Add a bonus" }, action_id: "payrun_bonus", value: `${run.id}|${forWho}` };
   if (forWho === "sam") {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Covers all finished, unpaid overtime up to now. Fix anything on the <${links.admin}|admin page> first (flag a slot to leave it out), then approve.` }] });
-    blocks.push({ type: "actions", elements: [{ type: "button", style: "primary", text: { type: "plain_text", text: "Approve and send to Jamie" }, action_id: "payrun_approve", value: run.id }] });
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Covers all finished, unpaid overtime up to now. Fix anything on the <${links.admin}|admin page> first (flag a slot to leave it out), add any bonuses, then approve.` }] });
+    blocks.push({ type: "actions", elements: [{ type: "button", style: "primary", text: { type: "plain_text", text: "Approve and send to Jamie" }, action_id: "payrun_approve", value: run.id }, bonusButton] });
   } else if (forWho === "jamie") {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Approved by ${run.approvedBy}. <${csvUrl}|Download CSV> for Mark's team. Press the button once you've sent it, and everything here is marked paid.` }] });
-    blocks.push({ type: "actions", elements: [{ type: "button", style: "primary", text: { type: "plain_text", text: "Sent to payroll" }, action_id: "payrun_sent", value: run.id }] });
+    const elements: Block[] = [];
+    if (showPayroll) {
+      const total = gbp(payroll!.payroll!.totalPence);
+      elements.push({
+        type: "button",
+        style: "primary",
+        text: { type: "plain_text", text: "Approve and email Lambert Chapman" },
+        action_id: "payroll_send",
+        value: run.id,
+        confirm: {
+          title: { type: "plain_text", text: "Send payroll?" },
+          text: { type: "mrkdwn", text: `This emails ${monthLabel(run.id)} payroll (${total} in total) to ${PAYROLL_TO} from your address, and marks the overtime paid.` },
+          confirm: { type: "plain_text", text: "Send it" },
+          deny: { type: "plain_text", text: "Not yet" },
+        },
+      });
+    }
+    elements.push(bonusButton);
+    elements.push({ type: "button", text: { type: "plain_text", text: "Refresh" }, action_id: "payroll_refresh", value: run.id });
+    elements.push({ type: "button", text: { type: "plain_text", text: "I sent it myself" }, action_id: "payrun_sent", value: run.id });
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: `Approved by ${run.approvedBy}. Changed a salary in the sheet? Press *Refresh*. <${csvUrl}|Overtime CSV>.${run.payrollError ? ` :warning: Last try failed: ${esc(run.payrollError)}` : ""}` }],
+    });
+    blocks.push({ type: "actions", elements });
+  } else if (run.emailedAt) {
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `:white_check_mark: Emailed to ${PAYROLL_TO} by ${run.sentBy}${run.emailTotalPence != null ? ` (${gbp(run.emailTotalPence)})` : ""}. Overtime marked paid. <${csvUrl}|CSV>` }] });
   } else {
     blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `:white_check_mark: Sent to payroll by ${run.sentBy}. All marked paid. <${csvUrl}|CSV>` }] });
   }
   return { text: title, blocks };
+}
+
+/** Add a bonus to this month's payroll (Sam or Jamie). `ref` is the message to redraw afterwards. */
+export function bonusModal(runId: string, ref: { channel: string; ts: string; forWho: PayRunAudience }): Block {
+  return {
+    type: "modal",
+    callback_id: "bonus_form",
+    private_metadata: JSON.stringify({ runId, ...ref }),
+    title: { type: "plain_text", text: "Add a bonus" },
+    submit: { type: "plain_text", text: "Add" },
+    close: { type: "plain_text", text: "Back" },
+    blocks: [
+      { type: "section", text: { type: "mrkdwn", text: `Goes in the ${monthLabel(runId)} payroll email to the accountant.` } },
+      {
+        type: "input",
+        block_id: "who",
+        label: { type: "plain_text", text: "Who" },
+        element: { type: "static_select", action_id: "v", options: STAFF.map((st) => ({ text: { type: "plain_text", text: st.name }, value: st.email })) },
+      },
+      {
+        type: "input",
+        block_id: "amount",
+        label: { type: "plain_text", text: "Amount (£, before tax)" },
+        element: { type: "plain_text_input", action_id: "v", placeholder: { type: "plain_text", text: "e.g. 250" } },
+      },
+      {
+        type: "input",
+        block_id: "reason",
+        optional: true,
+        label: { type: "plain_text", text: "What for" },
+        element: { type: "plain_text_input", action_id: "v", placeholder: { type: "plain_text", text: "e.g. Christmas bonus" } },
+        hint: { type: "plain_text", text: "Only Sam and Jamie see this. The accountant just gets the amount." },
+      },
+    ],
+  };
 }

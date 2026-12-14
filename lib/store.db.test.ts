@@ -97,6 +97,29 @@ test("database rules", { skip: !enabled && "set FIRESTORE_EMULATOR_HOST to run" 
     await assert.rejects(store.switchClaimRoute(r.claim.id, "early_finish", sam), /Already sent to payroll/);
   });
 
+  await t.test("payroll email: bonuses, one send only, then marked sent with the email recorded", async () => {
+    const jamie = { userId: "UJAMIE", email: "jamie@fomorentals.co.uk", name: "Jamie", admin: true };
+    await store.createPayRun("2027-01", [], now);
+    let run = await store.addBonus("2027-01", { name: "Louis", email: "Louis@fomorentals.co.uk", amountPence: 25000, reason: "Xmas" }, sam, now);
+    assert.equal(run.bonuses?.length, 1);
+    assert.equal(run.bonuses?.[0].email, "louis@fomorentals.co.uk");
+    await assert.rejects(store.addBonus("2027-01", { name: "Louis", email: "louis@x", amountPence: 0, reason: "" }, sam, now), /enter an amount/);
+    await assert.rejects(store.startPayrollEmail("2027-01", jamie, now), /hasn't approved/);
+    await store.approvePayRun("2027-01", sam, now);
+    const tries = await Promise.allSettled([store.startPayrollEmail("2027-01", jamie, now), store.startPayrollEmail("2027-01", jamie, now)]);
+    assert.equal(tries.filter((x) => x.status === "fulfilled").length, 1, "a double press sends once");
+    run = await store.releasePayrollEmail("2027-01", jamie, "403 no permission");
+    assert.equal(run.emailingAt, null);
+    assert.equal(run.payrollError, "403 no permission");
+    await store.startPayrollEmail("2027-01", jamie, now);
+    run = await store.markPayRunSent("2027-01", jamie, now, { messageId: "m1", totalPence: 123 });
+    assert.equal(run.status, "sent");
+    assert.equal(run.emailMessageId, "m1");
+    assert.equal((await store.getPayRun("2027-01"))?.emailTotalPence, 123);
+    await assert.rejects(store.startPayrollEmail("2027-01", jamie, now), /already gone/);
+    await assert.rejects(store.removeBonus("2027-01", run.bonuses![0].id, sam), /already gone/);
+  });
+
   await t.test("admin switches Paid and Time instead; an unsent summary drops a shift that becomes Time instead", async () => {
     const s = await store.createSlot({ ...base, date: "2026-11-20", startTime: "06:00", endTime: "06:30", leaveEarlyAt: "15:00" }, louis, now);
     const r = await store.claimSlot(s.id, people[4], "early_finish", now);

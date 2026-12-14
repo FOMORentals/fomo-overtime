@@ -6,12 +6,20 @@
 import { adminLink } from "./admin-link";
 import { deleteEvent, deleteInvite, deleteTeamEvent, isBusy, teamCalendarId, upsertEvent, upsertInvite, upsertTeamEvent } from "./calendar";
 import { appUrl, report } from "./report";
-import { approverFor, calendarWindow, timeInsteadLabel } from "./rules";
+import { approverFor, calendarWindow, timeInsteadLabel, waitingClaims } from "./rules";
+import { appendHistory, readTeam, sendPayrollEmail } from "./google-payroll";
+import { buildPayroll, emailContent, PAYROLL_SHEET_URL, type Payroll } from "./payroll";
+import { londonParts } from "./time";
 import { dm, dmEmail, overtimeChannel, slack } from "./slack";
 import { APPROVER_EMAIL, OPS_ALERT_EMAIL, PAYROLL_SENDER_EMAIL, staffByEmail } from "./staff";
-import { claimsForSlot, claimsForUser, getSlot, liveSlots, updateClaimFields, updateSlotFields, type Actor } from "./store";
-import type { Claim, Slot } from "./types";
-import { approvalMessage, claimConfirmation, decisionMessage, homeView, routeSwitchMessage, slotLine, slotMessage, workedConfirmation } from "./views";
+import {
+  claimsByIds, claimsForSlot, claimsForUser, getSlot, liveSlots, markPayRunSent, releasePayrollEmail, startPayrollEmail, unpaidCompletedClaims, updateClaimFields,
+  updateSlotFields, UserError, type Actor,
+} from "./store";
+import type { Claim, PayRun, Slot } from "./types";
+import {
+  approvalMessage, claimConfirmation, decisionMessage, homeView, payRunBlocks, routeSwitchMessage, slotLine, slotMessage, workedConfirmation, type PayRunAudience,
+} from "./views";
 
 export async function postSlotToChannel(slot: Slot): Promise<Slot> {
   const msg = slotMessage(slot, await claimsForSlot(slot.id), appUrl()); // someone may already have pressed "I worked this"
@@ -269,4 +277,59 @@ export async function publishHome(userId: string, actor?: Actor | null) {
 /** Signed admin/CSV links for whoever gets a pay-run message. */
 export function payRunLinks(email: string, runId: string) {
   return { admin: adminLink(appUrl(), email), csv: adminLink(appUrl(), email, `/api/export?run=${runId}`) };
+}
+
+// ---------- monthly payroll email (Jamie, 14 Dec 2026) ----------
+
+/** Builds the month-end message for Sam, Jamie or the finished state. Jamie's reads salaries from his sheet. */
+export async function payRunMessage(run: PayRun, forWho: PayRunAudience): Promise<{ text: string; blocks: unknown[] }> {
+  const claims = await claimsByIds(run.claimIds);
+  const waiting = forWho === "done" ? [] : waitingClaims(await unpaidCompletedClaims());
+  const email = forWho === "sam" ? APPROVER_EMAIL : PAYROLL_SENDER_EMAIL;
+  let payroll: { payroll: Payroll | null; error: string | null; sheetUrl: string } | null = null;
+  if (forWho === "jamie") {
+    try {
+      payroll = { payroll: buildPayroll(await readTeam(), run.id, claims, run.bonuses ?? []), error: null, sheetUrl: PAYROLL_SHEET_URL };
+    } catch (err) {
+      report(err, "payroll.read_team", { runId: run.id });
+      payroll = { payroll: null, error: googleError(err), sheetUrl: PAYROLL_SHEET_URL };
+    }
+  }
+  return payRunBlocks(run, claims, payRunLinks(email, run.id), forWho, waiting, payroll);
+}
+
+function googleError(err: unknown): string {
+  const e = err as { response?: { status?: number; data?: { error?: { message?: string } | string } }; message?: string };
+  const data = e.response?.data?.error;
+  const msg = typeof data === "string" ? data : data?.message;
+  return [e.response?.status, msg ?? e.message ?? String(err)].filter(Boolean).join(" ").slice(0, 300);
+}
+
+/**
+ * Jamie pressed "Approve and email Lambert Chapman": rebuild the figures fresh, send the email from his
+ * address, mark the overtime paid, then log the month in the sheet's History tab. A second press can't send twice.
+ */
+export async function sendPayroll(runId: string, actor: Actor): Promise<{ run: PayRun; historyNote: string }> {
+  const started = await startPayrollEmail(runId, actor);
+  let payroll: Payroll;
+  let messageId: string;
+  try {
+    const claims = await claimsByIds(started.claimIds);
+    payroll = buildPayroll(await readTeam(), runId, claims, started.bonuses ?? []);
+    if (!payroll.lines.length) throw new UserError("Nobody is on the Team tab for this month, so nothing was sent.");
+    messageId = await sendPayrollEmail(emailContent(payroll));
+  } catch (err) {
+    const msg = err instanceof UserError ? err.message : googleError(err);
+    await releasePayrollEmail(runId, actor, msg);
+    throw err;
+  }
+  const run = await markPayRunSent(runId, actor, Date.now(), { messageId, totalPence: payroll.totalPence });
+  let historyNote = "Added to the History tab.";
+  try {
+    if ((await appendHistory(payroll, londonParts(Date.now()).date)) === "already_there") historyNote = "That month was already in the History tab, so it wasn't added again.";
+  } catch (err) {
+    report(err, "payroll.history", { runId });
+    historyNote = `The email went, but adding it to the History tab failed (${googleError(err)}). Please add it by hand.`;
+  }
+  return { run, historyNote };
 }

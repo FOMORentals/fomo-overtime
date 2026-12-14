@@ -242,6 +242,18 @@ export function payRunDue(now: number, summaryDayFor: (month: string) => string)
   return month;
 }
 
+/**
+ * Tuesday before pay day from 9am London (the day the payroll email should go, Jamie 14 Dec 2026):
+ * returns the pay-run id so the cron can nudge Sam once if he hasn't approved the overtime yet.
+ */
+export function payrollNudgeDue(now: number, summaryDayFor: (month: string) => string): string | null {
+  const p = londonParts(now);
+  const month = p.date.slice(0, 7);
+  if (p.date !== addDays(summaryDayFor(month), 1)) return null;
+  if (minutesOf(p.time) < 9 * 60) return null;
+  return month;
+}
+
 /** Monday round-up: due on Mondays from 08:00 London. Returns that Monday's date (one round-up per week). */
 export function roundupDue(now: number): string | null {
   const p = londonParts(now);
