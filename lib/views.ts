@@ -1,6 +1,6 @@
 /** Slack Block Kit layouts. Pure functions (tested in views.test.ts). */
 import { counts, money, offersEarlyFinish, pairedSlotWarnings, spacesLeft, timeInsteadLabel, totalsByPerson } from "./rules";
-import { addMinutesToTime, londonParts, monthLabel, parseTime, prettyDate } from "./time";
+import { addDays, addMinutesToTime, londonParts, monthLabel, parseTime, prettyDate } from "./time";
 import { gbp, PAYROLL_TO, payrollPreviewText, type Payroll } from "./payroll";
 import { STAFF } from "./staff";
 import { SLOT_KINDS, SLOT_MINUTES, type Claim, type PayRun, type Slot } from "./types";
@@ -592,7 +592,7 @@ export function payRunBlocks(
   const csvUrl = links.csv;
   const bonusButton = { type: "button", text: { type: "plain_text", text: "Add a bonus" }, action_id: "payrun_bonus", value: `${run.id}|${forWho}` };
   if (forWho === "sam") {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Covers all finished, unpaid overtime up to now. Fix anything on the <${links.admin}|admin page> first (flag a slot to leave it out), add any bonuses, then approve.` }] });
+    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: `Covers finished, unpaid overtime up to ${prettyDate(addDays(run.coversBefore ?? londonParts(run.createdAt).date, -1))}${run.coversBefore ? " (overtime is paid a month behind)" : ""}. Fix anything on the <${links.admin}|admin page> first (flag a slot to leave it out), add any bonuses, then approve.` }] });
     blocks.push({ type: "actions", elements: [{ type: "button", style: "primary", text: { type: "plain_text", text: "Approve and send to Jamie" }, action_id: "payrun_approve", value: run.id }, bonusButton] });
   } else if (forWho === "jamie") {
     const elements: Block[] = [];

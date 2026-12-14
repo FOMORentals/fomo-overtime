@@ -96,6 +96,8 @@ export interface PayRun {
   status: "awaiting_sam" | "awaiting_jamie" | "sent";
   claimIds: string[];
   totalPence: number;
+  /** Overtime dated before this day (YYYY-MM-DD) is in this run: paid a month behind from Jan 2027. Missing on older runs. */
+  coversBefore?: string;
   approvedBy: string | null;
   approvedAt: number | null;
   sentBy: string | null;

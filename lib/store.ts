@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { FieldValue, type Transaction } from "firebase-admin/firestore";
 import { COL, db } from "./firestore";
 import {
-  amountFor, canClaim, canOffer, canRecordWorked, canSwitchRoute, isDecided, needsApproval, offersEarlyFinish, pastCutoff, spacesLeft, statusAfterCount,
+  amountFor, coversBefore, canClaim, canOffer, canRecordWorked, canSwitchRoute, isDecided, needsApproval, offersEarlyFinish, pastCutoff, spacesLeft, statusAfterCount,
   validatePastSlot, validateSlotInput, type ClaimRefusal, type OfferRefusal, type SwitchRefusal, type WorkedRefusal,
 } from "./rules";
 import { londonParts, slotInstants } from "./time";
@@ -107,13 +107,17 @@ export async function claimsWaitingApproval(): Promise<Claim[]> {
 }
 
 /**
- * How far back a shift can be posted (London date): the day the last summary sent to payroll was made
- * (Sam, 1 Dec 2026). Equality-only query, so no index is needed.
+ * How far back a shift can be posted (London date): the end of the period the last summary sent to payroll
+ * covered (Sam, 1 Dec 2026). Runs from Jan 2027 cover whole months (`coversBefore`); older runs covered up
+ * to the day they were made. Equality-only query, so no index is needed.
  */
 export async function pastShiftCutoff(now = Date.now()): Promise<string> {
   const snap = await db().collection(COL.payRuns).where("status", "==", "sent").get();
-  const made = snap.docs.map((d) => (d.data() as PayRun).createdAt).filter((n) => typeof n === "number");
-  return pastCutoff(made.length ? londonParts(Math.max(...made)).date : null, londonParts(now).date);
+  const ends = snap.docs.map((d) => {
+    const r = d.data() as PayRun;
+    return r.coversBefore ?? (typeof r.createdAt === "number" ? londonParts(r.createdAt).date : "");
+  }).filter(Boolean);
+  return pastCutoff(ends.length ? ends.sort().at(-1)! : null, londonParts(now).date);
 }
 
 export async function claimsByIds(ids: string[]): Promise<Claim[]> {
@@ -718,6 +722,7 @@ export async function createPayRun(id: string, claims: Claim[], now = Date.now()
       status: "awaiting_sam",
       claimIds: claims.map((c) => c.id),
       totalPence: claims.reduce((n, c) => n + c.amountPence, 0),
+      coversBefore: coversBefore(id),
       approvedBy: null,
       approvedAt: null,
       sentBy: null,

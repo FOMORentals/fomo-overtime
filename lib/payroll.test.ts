@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildPayroll, emailContent, historyRows, mimeMessage, monthSerial, monthlyPence, onPayroll, parseTeam, PAYROLL_TO } from "./payroll";
-import { payrollNudgeDue } from "./rules";
+import { claimsForRun, payRunDue, payrollNudgeDue } from "./rules";
 import { londonToUtc, summaryDay } from "./time";
 import { payRunBlocks } from "./views";
 import type { Bonus, Claim, PayRun } from "./types";
@@ -87,12 +87,34 @@ test("History rows: one per person, total as a formula, and the month's sheet se
   assert.equal(monthSerial("2026-12"), 46357); // =DATE(2026,12,1) in Sheets
 });
 
-test("payroll reminder: Tuesday before pay day from 9am only", () => {
-  // December 2026: pay day Fri 25 Dec, summary Mon 21 Dec, reminder Tue 22 Dec.
-  assert.equal(summaryDay("2026-12"), "2026-12-21");
-  assert.equal(payrollNudgeDue(londonToUtc("2026-12-22", "08:59"), summaryDay), null);
-  assert.equal(payrollNudgeDue(londonToUtc("2026-12-22", "09:00"), summaryDay), "2026-12");
-  assert.equal(payrollNudgeDue(londonToUtc("2026-12-21", "10:00"), summaryDay), null);
+test("payroll reminder: Tuesday after the summary Monday, from 9am only", () => {
+  // January 2027: pay day Fri 29 Jan, summary Mon 25 Jan, reminder Tue 26 Jan.
+  assert.equal(summaryDay("2027-01"), "2027-01-25");
+  assert.equal(payrollNudgeDue(londonToUtc("2027-01-26", "08:59"), summaryDay), null);
+  assert.equal(payrollNudgeDue(londonToUtc("2027-01-26", "09:00"), summaryDay), "2027-01");
+  assert.equal(payrollNudgeDue(londonToUtc("2027-01-25", "10:00"), summaryDay), null);
+});
+
+test("December runs early: the second Monday, before Lambert Chapman's Christmas closure", () => {
+  assert.equal(summaryDay("2027-12"), "2027-12-13");
+  assert.equal(summaryDay("2028-12"), "2028-12-11");
+  assert.equal(summaryDay("2029-12"), "2029-12-10");
+  assert.equal(summaryDay("2030-12"), "2030-12-09");
+  assert.equal(summaryDay("2031-12"), "2031-12-08");
+  assert.equal(payRunDue(londonToUtc("2027-12-13", "09:00"), summaryDay), "2027-12");
+  assert.equal(payrollNudgeDue(londonToUtc("2027-12-14", "09:00"), summaryDay), "2027-12");
+});
+
+test("December 2026 was sent by hand: no run, no reminder", () => {
+  assert.equal(payRunDue(londonToUtc(summaryDay("2026-12"), "10:00"), summaryDay), null);
+  assert.equal(payrollNudgeDue(londonToUtc("2026-12-15", "10:00"), summaryDay), null);
+  assert.equal(payrollNudgeDue(londonToUtc("2026-12-22", "10:00"), summaryDay), null);
+});
+
+test("overtime is paid a month behind: January's run covers everything unpaid before 1 Jan", () => {
+  const c = (date: string) => ({ ...claim("sam@fomorentals.co.uk", "Sam", 2500, date), date });
+  const got = claimsForRun("2027-01", [c("2026-11-28"), c("2026-12-31"), c("2027-01-01"), c("2027-01-20")]);
+  assert.deepEqual(got.map((x) => x.date), ["2026-11-28", "2026-12-31"]);
 });
 
 const run: PayRun = {

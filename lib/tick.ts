@@ -6,7 +6,7 @@
 import { payRunLinks, permalink, refreshSlot, refreshSlotMessage, repostSlot, syncTeamCalendar } from "./actions";
 import { teamCalendarId } from "./calendar";
 import { report } from "./report";
-import { claimsToComplete, dueNudges, payRunDue, payableClaims, payrollNudgeDue, roundupDue, slotsInWeek, waitingClaims } from "./rules";
+import { claimsForRun, claimsToComplete, dueNudges, payRunDue, payableClaims, payrollNudgeDue, roundupDue, slotsInWeek, waitingClaims } from "./rules";
 import { dm, dmEmail, overtimeChannel, slack } from "./slack";
 import { APPROVER_EMAIL, OPS_ALERT_EMAIL, PAYROLL_SENDER_EMAIL } from "./staff";
 import {
@@ -96,7 +96,7 @@ export async function runTick(deadline: number, now = Date.now()): Promise<TickR
     await attempt("payrun", async () => {
       if (await getPayRun(runId)) return;
       const unpaid = await unpaidCompletedClaims();
-      const payable = payableClaims(unpaid);
+      const payable = claimsForRun(runId, payableClaims(unpaid));
       const run = await createPayRun(runId, payable, now);
       if (!run) return;
       // Late paid shifts still waiting are listed under "Still to approve", not counted; payroll never waits for them.
