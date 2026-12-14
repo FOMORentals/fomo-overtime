@@ -99,25 +99,25 @@ test("database rules", { skip: !enabled && "set FIRESTORE_EMULATOR_HOST to run" 
 
   await t.test("payroll email: bonuses, one send only, then marked sent with the email recorded", async () => {
     const jamie = { userId: "UJAMIE", email: "jamie@fomorentals.co.uk", name: "Jamie", admin: true };
-    await store.createPayRun("2027-01", [], now);
-    let run = await store.addBonus("2027-01", { name: "Louis", email: "Louis@fomorentals.co.uk", amountPence: 25000, reason: "Xmas" }, sam, now);
+    await store.createPayRun("2026-10", [], now);
+    let run = await store.addBonus("2026-10", { name: "Louis", email: "Louis@fomorentals.co.uk", amountPence: 25000, reason: "Xmas" }, sam, now);
     assert.equal(run.bonuses?.length, 1);
     assert.equal(run.bonuses?.[0].email, "louis@fomorentals.co.uk");
-    await assert.rejects(store.addBonus("2027-01", { name: "Louis", email: "louis@x", amountPence: 0, reason: "" }, sam, now), /enter an amount/);
-    await assert.rejects(store.startPayrollEmail("2027-01", jamie, now), /hasn't approved/);
-    await store.approvePayRun("2027-01", sam, now);
-    const tries = await Promise.allSettled([store.startPayrollEmail("2027-01", jamie, now), store.startPayrollEmail("2027-01", jamie, now)]);
+    await assert.rejects(store.addBonus("2026-10", { name: "Louis", email: "louis@x", amountPence: 0, reason: "" }, sam, now), /enter an amount/);
+    await assert.rejects(store.startPayrollEmail("2026-10", jamie, now), /hasn't approved/);
+    await store.approvePayRun("2026-10", sam, now);
+    const tries = await Promise.allSettled([store.startPayrollEmail("2026-10", jamie, now), store.startPayrollEmail("2026-10", jamie, now)]);
     assert.equal(tries.filter((x) => x.status === "fulfilled").length, 1, "a double press sends once");
-    run = await store.releasePayrollEmail("2027-01", jamie, "403 no permission");
+    run = await store.releasePayrollEmail("2026-10", jamie, "403 no permission");
     assert.equal(run.emailingAt, null);
     assert.equal(run.payrollError, "403 no permission");
-    await store.startPayrollEmail("2027-01", jamie, now);
-    run = await store.markPayRunSent("2027-01", jamie, now, { messageId: "m1", totalPence: 123 });
+    await store.startPayrollEmail("2026-10", jamie, now);
+    run = await store.markPayRunSent("2026-10", jamie, now, { messageId: "m1", totalPence: 123 });
     assert.equal(run.status, "sent");
     assert.equal(run.emailMessageId, "m1");
-    assert.equal((await store.getPayRun("2027-01"))?.emailTotalPence, 123);
-    await assert.rejects(store.startPayrollEmail("2027-01", jamie, now), /already gone/);
-    await assert.rejects(store.removeBonus("2027-01", run.bonuses![0].id, sam), /already gone/);
+    assert.equal((await store.getPayRun("2026-10"))?.emailTotalPence, 123);
+    await assert.rejects(store.startPayrollEmail("2026-10", jamie, now), /already gone/);
+    await assert.rejects(store.removeBonus("2026-10", run.bonuses![0].id, sam), /already gone/);
   });
 
   await t.test("admin switches Paid and Time instead; an unsent summary drops a shift that becomes Time instead", async () => {
@@ -222,10 +222,10 @@ test("database rules", { skip: !enabled && "set FIRESTORE_EMULATOR_HOST to run" 
   await t.test("already worked: post a past shift, each person records their own, paid ones wait for approval", async () => {
     const later = londonToUtc("2026-11-25", "10:00");
     const cutoff = await store.pastShiftCutoff(later);
-    assert.equal(cutoff, "2026-11-05", "the day the last summary sent to payroll was made");
+    assert.equal(cutoff, "2026-11-01", "the first day the last run sent to payroll didn't cover (overtime is paid a month behind)");
     const past = { ...base, date: "2026-11-25", startTime: "07:30", endTime: "08:00", spaces: 2 };
     await assert.rejects(store.createSlot(past, louis, later), /already passed/, "no cut-off given: refused as before");
-    await assert.rejects(store.createSlot({ ...past, date: "2026-11-04" }, louis, later, cutoff), /sort it out with Sam/);
+    await assert.rejects(store.createSlot({ ...past, date: "2026-10-31" }, louis, later, cutoff), /sort it out with Sam/);
     const slot = await store.createSlot(past, louis, later, cutoff);
     assert.equal(slot.pastShift, true);
     const future = await store.createSlot({ ...base, date: "2026-11-26" }, louis, later, cutoff);

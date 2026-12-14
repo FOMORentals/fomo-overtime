@@ -122,8 +122,17 @@ export function finalFriday(month: string): string {
   return addDays(last.toISOString().slice(0, 10), -back);
 }
 
-/** The Monday before pay day, when Sam gets the month-end summary. */
+/**
+ * When Sam gets the month-end summary: the Monday before pay day. In December it's the second Monday
+ * (8th to 14th), because Lambert Chapman's payroll closes for Christmas around the 18th (Jamie, 14 Dec 2026).
+ */
 export function summaryDay(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  if (m === 12) {
+    const firstDow = new Date(Date.UTC(y, 11, 1)).getUTCDay();
+    const firstMonday = 1 + ((8 - firstDow) % 7);
+    return `${y}-12-${String(firstMonday + 7).padStart(2, "0")}`;
+  }
   return addDays(finalFriday(month), -4);
 }
 

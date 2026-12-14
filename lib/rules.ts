@@ -233,10 +233,31 @@ export function totalsByPerson(claims: Claim[]): PersonTotal[] {
   return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/**
+ * Months with no pay run from the app. December 2026: Jamie sent salaries and Christmas bonuses by hand on
+ * 14 Dec with no overtime (agreed with Sam, 11 Dec 2026), so December's overtime goes in January's pay.
+ */
+export const SKIPPED_RUNS: Record<string, string> = {
+  "2026-12": "sent by hand with no overtime; December's overtime is paid in January",
+};
+
+/**
+ * Overtime is paid a month behind (Sam, agreed by Jamie, 11 Dec 2026): the pay run for month M covers
+ * finished, unpaid overtime dated before the 1st of M, so each payment covers whole months.
+ */
+export function coversBefore(runId: string): string {
+  return `${runId}-01`;
+}
+
+export function claimsForRun(runId: string, payable: Claim[]): Claim[] {
+  return payable.filter((c) => c.date < coversBefore(runId));
+}
+
 /** Pay-run id for `now` if today is the summary Monday at/after 9am London, else null. */
 export function payRunDue(now: number, summaryDayFor: (month: string) => string): string | null {
   const p = londonParts(now);
   const month = p.date.slice(0, 7);
+  if (SKIPPED_RUNS[month]) return null;
   if (p.date !== summaryDayFor(month)) return null;
   if (minutesOf(p.time) < 9 * 60) return null;
   return month;
@@ -249,6 +270,7 @@ export function payRunDue(now: number, summaryDayFor: (month: string) => string)
 export function payrollNudgeDue(now: number, summaryDayFor: (month: string) => string): string | null {
   const p = londonParts(now);
   const month = p.date.slice(0, 7);
+  if (SKIPPED_RUNS[month]) return null;
   if (p.date !== addDays(summaryDayFor(month), 1)) return null;
   if (minutesOf(p.time) < 9 * 60) return null;
   return month;
@@ -331,7 +353,7 @@ export function pastCutoff(lastSentSummaryMadeOn: string | null, today: string):
 }
 
 export function beforeCutoffText(cutoff: string): string {
-  return `That's before ${prettyDate(cutoff)}, when the last overtime summary went to payroll. Please sort it out with Sam.`;
+  return `That's before ${prettyDate(cutoff)}, so it's in a pay period already sent to payroll. Please sort it out with Sam.`;
 }
 
 /** Extra checks for a slot whose start has passed. Returns errors (empty = fine). */
